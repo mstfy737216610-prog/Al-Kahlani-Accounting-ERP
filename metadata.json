@@ -1,0 +1,6 @@
+{
+  "name": "Al-Kahlani Accounting ERP",
+  "description": "نظام الكحلاني المحاسبي وإدارة الفروع والمخزون والمبيعات متعدد الفروع والمشتركين (Offline-First Multi-Tenant ERP).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

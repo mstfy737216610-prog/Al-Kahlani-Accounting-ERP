@@ -1,0 +1,93 @@
+================================================================================
+دليل بناء وتوقيع ونشر تطبيق الأندرويد (APK) عبر Termux — نظام الكحلاني للمحاسبة
+================================================================================
+
+المتطلبات المسبقة على الهاتف (Termux):
+--------------------------------------------------------------------------------
+1) تحديث الحزم وتثبيت الأدوات الأساسية:
+   pkg update && pkg upgrade -y
+   pkg install -y nodejs-lts openjdk-17 gradle git unzip zip apksigner
+
+2) التحقق من إصدارات الأدوات:
+   node -v        # يُفضّل v18 أو أحدث
+   java -version  # يجب أن يكون Java 17 (OpenJDK 17)
+   gradle -v      # يُفضّل Gradle 8.x متوافق مع Android Gradle Plugin
+
+الخطوة 1: بناء حزمة الويب المحسّنة لـ WebView الأوفلاين
+--------------------------------------------------------------------------------
+من المجلد الرئيسي للمشروع ("Al-Kahlani ahmed"):
+  npm install
+  BUILD_APK=1 npm run build:apk
+
+ملاحظة هندسية مهمة:
+- يقوم خيار `BUILD_APK=1` في `vite.config.ts` بتوليد حزمة IIFE واحدة بدون
+  `type="module"` أو `crossorigin` لتعمل بسرعة 100% على `file:///android_asset/www`
+  بدون أي مشاكل CORS في WebView.
+- عند تشغيل Gradle يتم استدعاء مهمة `copyWebDist` تلقائياً لنسخ محتويات
+  `dist/` إلى `android-apk/app/src/main/assets/www/`.
+
+الخطوة 2: فحص أمان AndroidManifest وإعدادات SQLCipher قبل البناء
+--------------------------------------------------------------------------------
+تأكد من الإعدادات التالية داخل `android-apk/`:
+- في `app/build.gradle`:
+  - `applicationId "com.alkahlani.accounting.erp"`
+  - `minSdk 24` ، `targetSdk 34` ، `compileSdk 34`
+  - تفعيل مكتبات التشفير:
+    implementation 'net.zetetic:sqlcipher-android:4.6.1'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+  - تفعيل R8/ProGuard في `release`:
+    minifyEnabled true
+    shrinkResources true
+- في `app/src/main/AndroidManifest.xml`:
+  - `android:allowBackup="false"`
+  - `android:fullBackupContent="false"`
+  - `android:usesCleartextTraffic="false"`
+
+الخطوة 3: إعداد متغيرات التوقيع الآمن (Keystore) وبناء نسخة الإنتاج (Release)
+--------------------------------------------------------------------------------
+1) لإنشاء مفتاح توقيع Release لأول مرة (احفظه في مكان آمن خارج المشروع):
+   keytool -genkey -v -keystore ~/alkahlani-release.jks \
+     -alias alkahlani -keyalg RSA -keysize 2048 -validity 10000
+
+2) تصدير متغيرات البيئة في جلسة البناء:
+   export ALK_KEYSTORE_PATH="$HOME/alkahlani-release.jks"
+   export ALK_KEYSTORE_PASS="كلمة_مرور_المخزن"
+   export ALK_KEY_ALIAS="alkahlani"
+   export ALK_KEY_PASS="كلمة_مرور_المفتاح"
+
+3) تنفيذ بناء Release الموقّع والمشفّر بـ R8:
+   cd android-apk
+   gradle assembleRelease
+
+   (أو لبناء نسخة تجريبية سريعة Debug أثناء التطوير):
+   gradle assembleDebug
+
+الخطوة 4: مسار مخرجات APK والتحقق من التوقيع والتثبيت
+--------------------------------------------------------------------------------
+- مسار Release APK الناتج:
+  android-apk/app/build/outputs/apk/release/app-release.apk
+- مسار Debug APK الناتج:
+  android-apk/app/build/outputs/apk/debug/app-debug.apk
+
+للتحقق من سلامة توقيع التطبيق:
+  apksigner verify --verbose android-apk/app/build/outputs/apk/release/app-release.apk
+
+لنسخ التطبيق مباشرة إلى مجلد التنزيلات على الهاتف لتثبيته:
+  cp android-apk/app/build/outputs/apk/release/app-release.apk \
+     /sdcard/Download/AlKahlani-ERP-Release.apk
+
+الخطوة 5: مسارات البيانات والنسخ المشفرة داخل الهاتف بعد التثبيت
+--------------------------------------------------------------------------------
+- قاعدة SQLCipher الداخلية المشفرة (AES-256):
+  /data/data/com.alkahlani.accounting.erp/databases/alkahlani_erp.db
+- المرآة المشفرة المعزولة لكل مشترك:
+  /sdcard/Download/AlKahlani/users/{tenant_id}/alkahlani_erp.db
+- النسخ الاحتياطية المشفرة القابلة للنقل لـ Google Drive (.alkbackup):
+  /sdcard/Download/AlKahlani/backups/
+
+ملاحظة أمان هامة:
+- إذا افتُح ملف `alkahlani_erp.db` بأي عارض SQLite عادي أو محرر نصوص سيظهر
+  مشفراً بالكامل ولا يمكن قراءته إطلاقاً بدون المفتاح المحفوظ في Android Keystore.
+- النسخة الاحتياطية `.alkbackup` مشفرة بـ AES-256-GCM ولا تُستعاد إلا بكلمة مرور
+  العميل المحددة عند التصدير.
+================================================================================

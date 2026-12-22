@@ -1,0 +1,78 @@
+================================================================================
+الدليل الهندسي الشامل للمطوّر — نظام الكحلاني للمحاسبة (Al-Kahlani Accounting ERP)
+================================================================================
+
+1. النظرة المعمارية العامة (Offline-First Multi-Tenant ERP)
+--------------------------------------------------------------------------------
+يعتمد نظام الكحلاني للمحاسبة على معمارية تعمل بالكامل دون اتصال (Offline-First)
+مع عزل تام بين المشتركين (Multi-Tenant Isolation) وعزل تشغيلي لكل فرع على جهاز
+مستقل، مع المزامنة الاختيارية عبر Supabase (RLS) والنسخ الاحتياطي المشفر
+بصيغة (.alkbackup) محلياً وعبر Google Drive.
+
+المكونات الرئيسية في الشجرة البرمجية:
+- Al-Kahlani ahmed/types/accounting.ts
+  النماذج والمخططات الكاملة للكيانات المحاسبية، الصلاحيات، الفروع، والاشتراكات.
+- Al-Kahlani ahmed/context/StoreContext.tsx
+  مخزن الحالة المركزي الموحد: يتولى الترحيل الآلي للقيود المزدوجة، قفل الفترة
+  المحاسبية، حارس شجرة الحسابات، سلسلة التدقيق SHA-256، والطابور الأوفلاين.
+- Al-Kahlani ahmed/utils/
+  - coaGuardService.ts        : حماية شجرة الحسابات، منع ربط الموظفين بالصناديق/العملاء، منع تكرار الأسماء والرموز، وحماية الحذف.
+  - backupEncryption.ts       : التشفير الثنائي `.alkbackup` (AES-256-GCM + PBKDF2-SHA256 100k + Gzip + إزالة التوكنات).
+  - alertsOversightEngine.ts  : سلسلة تدقيق SHA-256، قفل الفترة، ترتيب تحصيل الفروع، كشف الشذوذ، ومركز التنبيهات الحية.
+  - inventoryUnitsService.ts  : دقة 4 خانات عشرية، تنسيق الوحدات الهرمي، وتقرير تتبع حركة صنف واحد.
+  - reportBuilders.ts         : كتالوج التقارير الـ 20 وكشف حساب العميل المعزول حسب الفرع والتفاصيل الكاملة للفواتير.
+  - cloudSyncService.ts       : محرك المزامنة لـ 39 جدولاً في Supabase، أرشيف السحابة الكامل، ومصادقة الفروع والمالك.
+  - rbacNumbering.ts          : قوالب الصلاحيات الخمسة، النطاقات الرقمية المستقلة للفروع، ومطابقة الصلاحيات الفعالة.
+  - attendanceExpenseStocktake.ts : محرك الدوام المرن، تصنيفات المصروفات، ومحاضر الجرد الفعلي.
+  - databaseEngine.ts & sqliteBinary.ts : محرك التخزين IndexedDB / Web SQLite / Android SQLCipher Bridge.
+- Al-Kahlani ahmed/database/supabase_schema_rls.sql
+  مخطط PostgreSQL الكامل للـ 39 جدولاً مع سياسات Row-Level Security (RLS).
+- Al-Kahlani ahmed/android-apk/
+  تطبيق Android أصلي يستضيف الواجهة في WebView آمن مع SQLCipher AES-256.
+
+2. قواعد الأمان والتشفير الإلزامية
+--------------------------------------------------------------------------------
+1) قاعدة البيانات المحلية على أندرويد (SQLCipher):
+   - يستخدم التطبيق `net.zetetic:sqlcipher-android:4.6.1`.
+   - يُولَّد مفتاح عشوائي (32 بايت / 64 محرفاً سداسياً) عند أول تشغيل ويُخزَّن
+     داخل `EncryptedSharedPreferences` المحمية بـ `MasterKey.KeyScheme.AES256_GCM`
+     في Android Keystore.
+   - تُفتح قاعدة البيانات مع `PRAGMA cipher_memory_security = ON;` وتتم عمليات
+     الحفظ داخل Transaction ذرية مع إنشاء مرآة مشفرة للمشترك في:
+     /sdcard/Download/AlKahlani/users/{tenant_id}/alkahlani_erp.db
+
+2) صيغة النسخ الاحتياطي المشفر (.alkbackup):
+   - قبل أي تصدير يتم استدعاء `sanitizeStateForExport(state)` لحذف كافة توكنات
+     Supabase، روابط/مفاتيح الإعدادات، كلمات المرور النصية، وتوكنات الانضمام
+     المؤقتة.
+   - تُضغط الحزمة بـ Gzip ثم تُشفّر بـ AES-256-GCM بمفتاح مشتق من كلمة مرور
+     المستخدم عبر PBKDF2-SHA256 (100,000 دورة) مع Salt 16B و IV 12B عشوائيين
+     في كل تصدير، مع ربط ترويسة الملف (38 بايت) كـ AAD لكشف أي تلاعب.
+
+3) حماية تطبيق أندرويد والواجهات:
+   - `android:allowBackup="false"` و `android:fullBackupContent="false"`.
+   - `android:usesCleartextTraffic="false"` لمنع أي اتصال غير مشفر.
+   - تفعيل R8/ProGuard في نسخة الإنتاج (`minifyEnabled true`, `shrinkResources true`).
+   - يُمنع إظهار `service_role_key` أو حقول إدخال URL/Key في واجهة المشتركين،
+     ويُمنع وضع أي أرقام هواتف أو كلمات مرور حقيقية داخل `placeholder` في الكود.
+
+3. أوامر التطوير والاختبار والبناء (Web + Tests)
+--------------------------------------------------------------------------------
+# فحص الأنواع والتجميع (TypeScript)
+npm --prefix "Al-Kahlani ahmed" run lint
+
+# تشغيل جميع اختبارات المنطق المحاسبي والأمني (node:test via tsx)
+npx --yes tsx --test "Al-Kahlani ahmed/utils/"*.test.ts
+
+# بناء نسخة الويب الإنتاجية
+npm --prefix "Al-Kahlani ahmed" run build
+
+# بناء حزمة الويب المهيأة للعمل داخل أندرويد WebView (file:///android_asset/www)
+BUILD_APK=1 npm --prefix "Al-Kahlani ahmed" run build:apk
+
+4. التواصل الرسمي والدعم الهندسي لمالك المنصة
+--------------------------------------------------------------------------------
+- المطوّر ومالك النظام : مصطفى احمد سيف عبده
+- الهاتف / واتساب        : 737216610 (https://wa.me/967737216610)
+- البريد الإلكتروني      : mstfyahmed737@gmail.com
+================================================================================
