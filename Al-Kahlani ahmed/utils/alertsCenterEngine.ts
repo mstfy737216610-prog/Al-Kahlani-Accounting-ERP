@@ -604,15 +604,28 @@ export function buildFullAlertsCenter(params: {
   // 3. Inventory: Low Stock, Expiring/Expired Items & Transfer Shortages
   // =========================================================================
   if (canSeeInventory) {
+    const whList = state.warehouses || [];
     for (const it of (state.items || []) as InventoryItem[]) {
+      if (it.isArchived) continue;
       if (!inBranchScope(it.branchId)) continue;
-      const totalStock = Object.values(it.stockByWarehouse || {}).reduce(
-        (s, q) => s + (Number(q) || 0),
+      const scopedWhIds = new Set(
+        whList
+          .filter((w) => branchId === 'all' || w.branchId === branchId)
+          .map((w) => w.id)
+      );
+      const matchingEntries = Object.entries(it.stockByWarehouse || {}).filter(([whId]) =>
+        scopedWhIds.size === 0 ? true : scopedWhIds.has(whId)
+      );
+      const totalStock = (matchingEntries.length > 0 ? matchingEntries : Object.entries(it.stockByWarehouse || {})).reduce(
+        (s, [, q]) => s + (Number(q) || 0),
         0
       );
+      const firstWh = matchingEntries[0]?.[0] ? whList.find((w) => w.id === matchingEntries[0][0]) : undefined;
+      const resolvedBranchId = firstWh?.branchId || it.branchId;
+      const resolvedBranchName = branchMap.get(resolvedBranchId) || 'الفرع';
 
-      if (it.reorderLevel > 0 && totalStock <= it.reorderLevel) {
-        const alertKey = `low_stock:${it.id}`;
+      if (matchingEntries.length > 0 && Number(it.reorderLevel) > 0 && totalStock <= it.reorderLevel) {
+        const alertKey = `low_stock:${it.id}:${resolvedBranchId}`;
         const action = actionMap.get(alertKey);
         const lc = resolveAlertLifecycle({
           action,
@@ -627,12 +640,15 @@ export function buildFullAlertsCenter(params: {
           effectiveStatus: lc.effectiveStatus,
           isBrokenPromise: false,
           isDueToday: lc.isDueToday,
-          branchId: it.branchId,
-          branchName: branchMap.get(it.branchId) || 'فرع',
+          branchId: resolvedBranchId,
+          branchName: resolvedBranchName,
           entityId: it.id,
           entityName: it.name,
-          title: totalStock <= 0 ? `نفاد مخزون: ${it.name}` : `قريب النفاد: ${it.name}`,
-          detail: `المتوفر: ${totalStock} ${it.unit} · حد الطلب: ${it.reorderLevel} ${it.unit}`,
+          title:
+            totalStock <= 0
+              ? `نفاد مخزون: ${it.name} (${resolvedBranchName})`
+              : `قريب النفاد: ${it.name} (${resolvedBranchName})`,
+          detail: `الفرع: ${resolvedBranchName}${firstWh ? ` · المخزن: ${firstWh.name}` : ''} · المتوفر: ${totalStock} ${it.unit} · حد الطلب: ${it.reorderLevel} ${it.unit}`,
           amount: roundMoney(Math.max(0, (it.reorderLevel - totalStock) * (it.costPrice || 0))),
           daysOverdue: 0,
           date: todayIso,
@@ -648,7 +664,7 @@ export function buildFullAlertsCenter(params: {
             totalStock,
             reorderLevel: it.reorderLevel,
           },
-          targetNav: 'inventory',
+          targetNav: 'warehouses',
           targetRecordId: it.id,
         });
       }

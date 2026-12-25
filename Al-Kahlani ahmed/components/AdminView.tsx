@@ -2193,7 +2193,7 @@ export function AdminView() {
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
                   <tr>
-                    <th className="text-right py-3 px-4 font-medium">الصلاحية التفصيلية</th>
+                    <th className="text-right py-3 px-4 font-medium whitespace-nowrap">الصلاحية التفصيلية</th>
                     {roleTemplates.map((t) => (
                       <th key={t.id} className="text-center py-3 px-3 font-medium whitespace-nowrap">
                         <span
@@ -2239,7 +2239,7 @@ export function AdminView() {
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
                   <tr>
-                    <th className="text-right py-3 px-4 font-medium">الصلاحية التفصيلية</th>
+                    <th className="text-right py-3 px-4 font-medium whitespace-nowrap">الصلاحية التفصيلية</th>
                     {state.users.map((u) => {
                       const ba = getEffectiveBranchAssignment(u, matrixBranchId);
                       return (

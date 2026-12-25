@@ -13,9 +13,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import { hasBranchPermission } from '../utils/rbacNumbering';
+import { filterWarehousesForUser, hasBranchPermission } from '../utils/rbacNumbering';
 import { formatMoney, getItemWarehouseStock, roundMoney } from '../utils/rules';
 import { AutocompleteSelect } from './ui/AutocompleteSelect';
+import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
+import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
+import {
+  isDateInRange,
+  type DateRangePreset,
+} from '../utils/dateFilterHelpers';
 
 export type TransfersTab = 'stock' | 'requests' | 'cash' | 'reconciliations' | 'customer';
 
@@ -30,6 +36,9 @@ export function TransfersView({
     state,
     currentUser,
     activeBranchId,
+    setActiveBranchId,
+    setActiveNav,
+    jumpToRecord,
     workingBranchId,
     todayIso,
     createStockTransfer,
@@ -53,6 +62,9 @@ export function TransfersView({
 
   const [tab, setTab] = useState<TransfersTab>(initialTab);
   const [highlightedTransferId, setHighlightedTransferId] = useState<string | null>(null);
+  const [datePreset, setDatePreset] = useState<DateRangePreset>('all');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
   const symbol = state.settings.currencySymbol;
 
   useEffect(() => {
@@ -155,8 +167,12 @@ export function TransfersView({
     [state.branches, workingBranchId]
   );
   const sourceWarehouses = useMemo(
-    () => state.warehouses.filter((w) => w.branchId === workingBranchId),
-    [state.warehouses, workingBranchId]
+    () =>
+      filterWarehousesForUser(
+        state.warehouses.filter((w) => w.branchId === workingBranchId),
+        currentUser
+      ),
+    [state.warehouses, workingBranchId, currentUser]
   );
   const destWarehouses = useMemo(
     () => state.warehouses.filter((w) => w.branchId === toBranchId),
@@ -227,11 +243,13 @@ export function TransfersView({
         (t) => t.fromBranchId === currentUser.branchId || t.toBranchId === currentUser.branchId
       );
     }
-    if (activeBranchId === 'all') return state.stockTransfers;
-    return state.stockTransfers.filter(
-      (t) => t.fromBranchId === activeBranchId || t.toBranchId === activeBranchId
-    );
-  }, [state.stockTransfers, currentUser, activeBranchId]);
+    const base = activeBranchId === 'all'
+      ? state.stockTransfers
+      : state.stockTransfers.filter(
+          (t) => t.fromBranchId === activeBranchId || t.toBranchId === activeBranchId
+        );
+    return base.filter((t) => isDateInRange(t.date, fromDate, toDate));
+  }, [state.stockTransfers, currentUser, activeBranchId, fromDate, toDate]);
 
   const visibleStockRequests = useMemo(() => {
     const list = state.stockRequests || [];
@@ -241,9 +259,11 @@ export function TransfersView({
         (r) => r.fromBranchId === currentUser.branchId || r.toBranchId === currentUser.branchId
       );
     }
-    if (activeBranchId === 'all') return list;
-    return list.filter((r) => r.fromBranchId === activeBranchId || r.toBranchId === activeBranchId);
-  }, [state.stockRequests, currentUser, activeBranchId]);
+    const base = activeBranchId === 'all'
+      ? list
+      : list.filter((r) => r.fromBranchId === activeBranchId || r.toBranchId === activeBranchId);
+    return base.filter((r) => isDateInRange(r.date, fromDate, toDate));
+  }, [state.stockRequests, currentUser, activeBranchId, fromDate, toDate]);
 
   const pendingStockRequestsCount = useMemo(
     () =>
@@ -264,9 +284,11 @@ export function TransfersView({
         (t) => t.fromBranchId === currentUser.branchId || t.toBranchId === currentUser.branchId
       );
     }
-    if (activeBranchId === 'all') return list;
-    return list.filter((t) => t.fromBranchId === activeBranchId || t.toBranchId === activeBranchId);
-  }, [state.cashTransfers, currentUser, activeBranchId]);
+    const base = activeBranchId === 'all'
+      ? list
+      : list.filter((t) => t.fromBranchId === activeBranchId || t.toBranchId === activeBranchId);
+    return base.filter((t) => isDateInRange(t.date, fromDate, toDate));
+  }, [state.cashTransfers, currentUser, activeBranchId, fromDate, toDate]);
 
   const pendingApprovals = useMemo(
     () => (state.branchApprovals || []).filter((a) => a.status === 'pending'),
@@ -384,7 +406,38 @@ export function TransfersView({
   const workingBranchName = state.branches.find((b) => b.id === workingBranchId)?.name;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
+      {!lockTab && (
+        <AdminBranchScopeBar
+          isAdmin={currentUser.role === 'admin'}
+          branches={state.branches}
+          value={currentUser.role === 'admin' ? activeBranchId : currentUser.branchId}
+          onChange={(bid) => setActiveBranchId(bid)}
+          sectionLabel="التحويلات والطلبات"
+          onOpenReports={() =>
+            jumpToRecord({
+              nav: 'reports',
+              tab: 'transfers',
+              branchId: currentUser.role === 'admin' ? activeBranchId : currentUser.branchId,
+            })
+          }
+          reportsLabel="كشف التحويلات"
+          className="no-print"
+        />
+      )}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 no-print">
+        <SmartDateRangeBar
+          preset={datePreset}
+          fromDate={fromDate}
+          toDate={toDate}
+          todayIso={todayIso}
+          onChange={(next) => {
+            setDatePreset(next.preset);
+            setFromDate(next.fromDate);
+            setToDate(next.toDate);
+          }}
+        />
+      </div>
       {!lockTab && (
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg w-fit">
           <button

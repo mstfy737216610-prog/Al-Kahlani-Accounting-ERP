@@ -29,7 +29,6 @@ import {
 } from '../utils/attendanceExpenseStocktake';
 import { ExpenseReportPanel } from './ExpenseReportPanel';
 import {
-  addDaysToIso,
   formatMoney,
   getVoucherDirection,
   getVoucherTypeLabel,
@@ -44,6 +43,14 @@ import {
 } from '../utils/erpHelpers';
 import { isGroupAccount, resolveAccount } from '../utils/journalEngine';
 import { AutocompleteSelect, type AutocompleteOption } from './ui/AutocompleteSelect';
+import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
+import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
+import {
+  groupRecordsByDay,
+  isDateInRange,
+  resolveDateRangePreset,
+  type DateRangePreset,
+} from '../utils/dateFilterHelpers';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import {
   filterAccountsForUser,
@@ -69,6 +76,9 @@ export function VouchersView() {
     state,
     currentUser,
     activeBranchId,
+    setActiveBranchId,
+    setActiveNav,
+    jumpToRecord,
     workingBranchId,
     todayIso,
     createVoucher,
@@ -77,6 +87,7 @@ export function VouchersView() {
     deepLink,
     clearDeepLink,
     logCustomerMessage,
+    updateSettings,
     pushToast,
   } = useStore();
 
@@ -97,9 +108,9 @@ export function VouchersView() {
   const [pendingApprovalMsg, setPendingApprovalMsg] = useState('');
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
-  const [recentDatePreset, setRecentDatePreset] = useState<'today' | 'yesterday' | 'last7' | 'custom' | 'all'>('today');
-  const [recentFromDate, setRecentFromDate] = useState(todayIso);
-  const [recentToDate, setRecentToDate] = useState(todayIso);
+  const [recentDatePreset, setRecentDatePreset] = useState<DateRangePreset>('today');
+  const [recentFromDate, setRecentFromDate] = useState(() => resolveDateRangePreset('today', todayIso).fromDate);
+  const [recentToDate, setRecentToDate] = useState(() => resolveDateRangePreset('today', todayIso).toDate);
   const [previewVoucher, setPreviewVoucher] = useState<Voucher | null>(null);
   const [instantMsg, setInstantMsg] = useState<{
     customerId: string;
@@ -238,6 +249,7 @@ export function VouchersView() {
     if (!currentUser) return [];
     const byBranch = scopeByBranch(state.vouchers, activeBranchId, currentUser.role, currentUser.branchId);
     return filterVouchersForUser(byBranch, state.customers, currentUser)
+      .filter((v) => isDateInRange(v.date, recentFromDate, recentToDate))
       .filter((v) => (filterType === 'all' ? true : v.type === filterType))
       .filter((v) => {
         const q = search.trim().toLowerCase();
@@ -248,7 +260,12 @@ export function VouchersView() {
           v.notes.toLowerCase().includes(q)
         );
       });
-  }, [state.vouchers, state.customers, activeBranchId, currentUser, filterType, search]);
+  }, [state.vouchers, state.customers, activeBranchId, currentUser, filterType, search, recentFromDate, recentToDate]);
+
+  const groupedScopedVouchers = useMemo(
+    () => groupRecordsByDay(scopedVouchers, (v) => v.date),
+    [scopedVouchers]
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -325,7 +342,12 @@ export function VouchersView() {
     setPendingApprovalMsg('');
 
     if (res.voucher) {
-      setPreviewVoucher(res.voucher);
+      if (state.settings.autoPrintAfterSave) {
+        setPreviewVoucher(res.voucher);
+        setTimeout(() => window.print(), 250);
+      } else {
+        pushToast('success', `تم حفظ السند رقم ${res.voucher.voucherNumber} بنجاح.`);
+      }
       if (type === 'receipt_customer' && partyId) {
         const cus = branchCustomers.find((c) => c.id === partyId);
         if (cus) {
@@ -344,6 +366,8 @@ export function VouchersView() {
             branchName: br?.name,
             branchPhone: br?.phone || state.settings.phone,
             symbol,
+            customTemplate: msgSettings.receiptTemplate,
+            useCustomTemplate: msgSettings.useCustomTemplates,
             blocks: msgSettings.receiptBlocks || msgSettings.blocks,
           });
           setInstantMsg({
@@ -384,30 +408,14 @@ export function VouchersView() {
     if (!currentUser) return [];
     const byBranch = scopeByBranch(state.vouchers, activeBranchId, currentUser.role, currentUser.branchId);
     const scoped = filterVouchersForUser(byBranch, state.customers, currentUser);
-    if (recentDatePreset === 'all') return scoped;
-    if (recentDatePreset === 'today') return scoped.filter((v) => v.date === todayIso);
-    if (recentDatePreset === 'yesterday') {
-      const y = addDaysToIso(todayIso, -1);
-      return scoped.filter((v) => v.date === y);
-    }
-    if (recentDatePreset === 'last7') {
-      const from = addDaysToIso(todayIso, -6);
-      return scoped.filter((v) => v.date >= from && v.date <= todayIso);
-    }
-    return scoped.filter(
-      (v) =>
-        (!recentFromDate || v.date >= recentFromDate) &&
-        (!recentToDate || v.date <= recentToDate)
-    );
+    return scoped.filter((v) => isDateInRange(v.date, recentFromDate, recentToDate));
   }, [
     state.vouchers,
     state.customers,
     activeBranchId,
     currentUser,
-    recentDatePreset,
     recentFromDate,
     recentToDate,
-    todayIso,
   ]);
 
   const cashFlowKpis = useMemo(() => {
@@ -460,8 +468,6 @@ export function VouchersView() {
     [type, numberingCfg, state.vouchers, workingBranchId, workingBranchObj, workingBranchIdx, date]
   );
 
-  if (!currentUser) return null;
-
   const direction = getVoucherDirection(type);
   const parsedAmount = Number(amount) > 0 ? Number(amount) : 0;
   const selectedCashbox = branchCashboxes.find((cb) => cb.id === cashboxId);
@@ -472,7 +478,7 @@ export function VouchersView() {
 
   const dailyLimitStatus = useMemo(
     () =>
-      type === 'general_expense'
+      type === 'general_expense' && currentUser
         ? checkDailyExpenseLimit({
             branch: workingBranchObj,
             vouchers: state.vouchers,
@@ -481,7 +487,7 @@ export function VouchersView() {
             isAdmin: currentUser.role === 'admin',
           })
         : null,
-    [type, workingBranchObj, state.vouchers, date, parsedAmount, currentUser.role]
+    [type, workingBranchObj, state.vouchers, date, parsedAmount, currentUser]
   );
 
   const selectedPartyCustomer =
@@ -513,9 +519,26 @@ export function VouchersView() {
     }
   };
 
+  if (!currentUser) return null;
+
   return (
     <div className="space-y-2.5 w-full max-w-full overflow-x-hidden">
       <div className="space-y-2.5 no-print">
+        <AdminBranchScopeBar
+          isAdmin={currentUser.role === 'admin'}
+          branches={state.branches}
+          value={currentUser.role === 'admin' ? activeBranchId : currentUser.branchId}
+          onChange={(bid) => setActiveBranchId(bid)}
+          sectionLabel="السندات"
+          onOpenReports={() =>
+            jumpToRecord({
+              nav: 'reports',
+              tab: 'cashbox_statement',
+              branchId: currentUser.role === 'admin' ? activeBranchId : currentUser.branchId,
+            })
+          }
+          reportsLabel="كشف الصندوق والسندات"
+        />
         {/* Top Compact Rounded Toolbar Card */}
         <div
           data-testid="vouchers-kpi-grid"
@@ -1051,9 +1074,23 @@ export function VouchersView() {
                     setCustomParty('');
                     setError('');
                   }}
-                  className="h-10 px-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-700 dark:text-slate-200 font-bold text-xs cursor-pointer"
+                  className="erp-btn h-10 px-4 font-bold text-xs cursor-pointer"
                 >
                   F2 جديد
+                </button>
+                <button
+                  type="button"
+                  data-testid="voucher-auto-print-toggle"
+                  onClick={() =>
+                    updateSettings({ autoPrintAfterSave: !state.settings.autoPrintAfterSave })
+                  }
+                  className={`h-10 px-3 rounded-[5px] border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                    state.settings.autoPrintAfterSave
+                      ? 'bg-[#eef4fb] dark:bg-sky-950/60 border-[#1b59a3] text-[#0f3b6f] dark:text-sky-300'
+                      : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  طباعة تلقائية: {state.settings.autoPrintAfterSave ? 'مفعّلة' : 'مغلقة'}
                 </button>
               </div>
             </div>
@@ -1061,48 +1098,17 @@ export function VouchersView() {
             {/* Card 3: السندات المسجلة مؤخراً */}
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden shadow-xs">
               <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="font-bold text-slate-800 dark:text-slate-200 ml-1">السندات:</span>
-                  {(
-                    [
-                      ['today', 'اليوم فقط'],
-                      ['yesterday', 'أمس'],
-                      ['last7', 'آخر 7 أيام'],
-                      ['custom', 'فترة مخصصة'],
-                      ['all', 'الكل'],
-                    ] as const
-                  ).map(([k, lbl]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      onClick={() => setRecentDatePreset(k)}
-                      className={`px-2 py-0.5 rounded-lg border cursor-pointer font-semibold ${
-                        recentDatePreset === k
-                          ? 'bg-brand-600 text-white border-brand-600'
-                          : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
-                      }`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-                {recentDatePreset === 'custom' && (
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="date"
-                      value={recentFromDate}
-                      onChange={(e) => setRecentFromDate(e.target.value)}
-                      className="px-1.5 py-0.5 border border-slate-300 rounded-lg bg-white dark:bg-slate-950"
-                    />
-                    <span>إلى</span>
-                    <input
-                      type="date"
-                      value={recentToDate}
-                      onChange={(e) => setRecentToDate(e.target.value)}
-                      className="px-1.5 py-0.5 border border-slate-300 rounded-lg bg-white dark:bg-slate-950"
-                    />
-                  </div>
-                )}
+                <SmartDateRangeBar
+                  preset={recentDatePreset}
+                  fromDate={recentFromDate}
+                  toDate={recentToDate}
+                  todayIso={todayIso}
+                  onChange={(next) => {
+                    setRecentDatePreset(next.preset);
+                    setRecentFromDate(next.fromDate);
+                    setRecentToDate(next.toDate);
+                  }}
+                />
                 <span className="text-slate-500 font-mono">{branchAllVouchers.length} سند</span>
               </div>
 
@@ -1203,27 +1209,40 @@ export function VouchersView() {
         ) : viewMode === 'expense_report' ? (
           <ExpenseReportPanel />
         ) : (
-          <div className="bg-white dark:bg-slate-900">
-            <div className="erp-form-band px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2">
-              <select
-                aria-label="تصفية حسب نوع السند"
-                value={filterType}
-                onChange={(e) => setFilterType(e.target.value)}
-                className="erp-input h-7 px-2 text-xs font-semibold"
-              >
-                <option value="all">جميع أنواع السندات</option>
-                {VOUCHER_TYPES.map((vt) => (
-                  <option key={vt} value={vt}>
-                    {getVoucherTypeLabel(vt)}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="بحث برقم السند أو البيان..."
-                className="erp-input h-7 px-2.5 text-xs w-full sm:w-64"
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden shadow-xs">
+            <div className="erp-form-band px-3 py-2 border-b space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <select
+                  aria-label="تصفية حسب نوع السند"
+                  value={filterType}
+                  onChange={(e) => setFilterType(e.target.value)}
+                  className="erp-input h-7 px-2 text-xs font-semibold"
+                >
+                  <option value="all">جميع أنواع السندات</option>
+                  {VOUCHER_TYPES.map((vt) => (
+                    <option key={vt} value={vt}>
+                      {getVoucherTypeLabel(vt)}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="بحث برقم السند أو البيان..."
+                  className="erp-input h-7 px-2.5 text-xs w-full sm:w-64"
+                />
+              </div>
+              <SmartDateRangeBar
+                preset={recentDatePreset}
+                fromDate={recentFromDate}
+                toDate={recentToDate}
+                todayIso={todayIso}
+                onChange={(next) => {
+                  setRecentDatePreset(next.preset);
+                  setRecentFromDate(next.fromDate);
+                  setRecentToDate(next.toDate);
+                }}
               />
             </div>
             <div className="overflow-x-auto min-h-[380px]">
@@ -1248,7 +1267,27 @@ export function VouchersView() {
                       </td>
                     </tr>
                   ) : (
-                    scopedVouchers.map((v) => {
+                    groupedScopedVouchers.map((bucket) => {
+                      const dayIn = bucket.items
+                        .filter((x) => x.direction === 'in')
+                        .reduce((s, x) => s + (x.amount || 0), 0);
+                      const dayOut = bucket.items
+                        .filter((x) => x.direction !== 'in')
+                        .reduce((s, x) => s + (x.amount || 0), 0);
+                      return (
+                        <React.Fragment key={bucket.date}>
+                          <tr className="bg-slate-100/90 dark:bg-slate-800/80 border-y border-slate-200 dark:border-slate-700 text-[10.5px]">
+                            <td colSpan={8} className="py-1.5 px-3 font-bold text-slate-700 dark:text-slate-200">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono">{bucket.date} · ({bucket.count} سند)</span>
+                                <div className="flex flex-wrap items-center gap-3 font-mono">
+                                  <span className="text-emerald-700 dark:text-emerald-400">وارد: +{formatMoney(dayIn, symbol)}</span>
+                                  <span className="text-rose-700 dark:text-rose-400">صادر: -{formatMoney(dayOut, symbol)}</span>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                          {bucket.items.map((v) => {
                       const isPendingSync =
                         v.syncFlag === 0 ||
                         (state.syncOutbox || []).some(
@@ -1352,6 +1391,9 @@ export function VouchersView() {
                         </td>
                       </tr>
                     );
+                          })}
+                        </React.Fragment>
+                      );
                     })
                   )}
                 </tbody>
@@ -1390,6 +1432,10 @@ export function VouchersView() {
                     branchPhone: vBranch?.phone || state.settings.phone,
                     symbol,
                     customTemplate: getResolvedMessaging(state.settings).receiptTemplate,
+                    useCustomTemplate: getResolvedMessaging(state.settings).useCustomTemplates,
+                    blocks:
+                      getResolvedMessaging(state.settings).receiptBlocks ||
+                      getResolvedMessaging(state.settings).blocks,
                   }),
                 }
               : null;

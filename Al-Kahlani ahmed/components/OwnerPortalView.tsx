@@ -574,7 +574,7 @@ export function OwnerPortalView() {
               )}
               <span>
                 {ownerCloudStatus.state === 'connected'
-                  ? 'متصل بسحابة Supabase'
+                  ? 'متصل بالسحابة المركزية'
                   : ownerCloudStatus.state === 'offline'
                     ? 'وضع أوفلاين محلي'
                     : 'يلزم ربط جلسة السحابة'}
@@ -588,7 +588,7 @@ export function OwnerPortalView() {
               className="h-9 px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-emerald-300 inline-flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingSubs ? 'animate-spin' : ''}`} />
-              <span>مزامنة من Supabase</span>
+              <span>مزامنة من السحابة</span>
             </button>
             <div className="text-xs text-slate-400 num">التاريخ: {todayIso}</div>
           </div>
@@ -606,7 +606,7 @@ export function OwnerPortalView() {
                 <div className="space-y-0.5">
                   <div className="font-bold text-amber-300 flex items-center gap-1.5">
                     <Cloud className="w-4 h-4" />
-                    <span>تنشيط جلسة السحابة المركزية (Supabase Auth)</span>
+                    <span>تنشيط جلسة السحابة المركزية</span>
                   </div>
                   <p className="text-slate-300">
                     تم فتح لوحة المطور محلياً بنجاح. للرفع الفوري للإعلانات وجلب إحصائيات السحابة، أكّد كلمة مرور حسابك ({oc.ownerPortalEmail || oc.supportEmail}).
@@ -663,7 +663,7 @@ export function OwnerPortalView() {
                 <div className="flex items-center gap-2">
                   <Activity className="w-4 h-4 text-emerald-400" />
                   <h3 className="text-sm font-display font-bold text-white">
-                    إحصائيات السحابة الفورية (Supabase Telemetry)
+                    إحصائيات السحابة الفورية
                   </h3>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1756,7 +1756,7 @@ export function OwnerPortalView() {
                       <div className="break-all">
                         بصمة الجهاز الحالية: <code className="text-sky-300 font-mono">{diagReport.deviceFingerprint}</code>
                       </div>
-                      <div>وقت الفحص: <span className="num">{new Date(diagReport.checkedAt).toLocaleString('ar-SA')}</span></div>
+                      <div>وقت الفحص: <span dir="ltr" className="num font-mono">{new Date(diagReport.checkedAt).toLocaleString('en-GB')}</span></div>
                     </div>
                   </div>
                 </div>

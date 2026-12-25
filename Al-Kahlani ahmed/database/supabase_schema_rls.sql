@@ -152,12 +152,13 @@ CREATE TABLE IF NOT EXISTS public.subscriptions (
   owner_name TEXT NOT NULL DEFAULT '',
   phone TEXT NOT NULL DEFAULT '',
   country_code TEXT NOT NULL DEFAULT '+967',
-  plan TEXT NOT NULL DEFAULT 'annual',
+  plan TEXT NOT NULL DEFAULT 'trial',
   max_branches INTEGER NOT NULL DEFAULT 3,
   amount NUMERIC(18, 2) NOT NULL DEFAULT 0,
   start_date TEXT NOT NULL DEFAULT '',
   end_date TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'active',
+  status TEXT NOT NULL DEFAULT 'pending',
+  subscription_mode TEXT NOT NULL DEFAULT 'drive_only',
   notes TEXT NOT NULL DEFAULT '',
   sync_flag INTEGER NOT NULL DEFAULT 1,
   last_sync_time BIGINT NOT NULL DEFAULT 0,
@@ -176,22 +177,21 @@ CREATE POLICY sub_select_policy ON public.subscriptions
     OR (tenant_id <> '' AND tenant_id = public.current_tenant_id())
   );
 
+-- SECURITY: Only platform super admins can activate, renew, suspend, or modify subscriptions!
+-- Subscribers CANNOT self-activate or extend their own subscription via direct API calls.
 DROP POLICY IF EXISTS sub_insert_policy ON public.subscriptions;
 CREATE POLICY sub_insert_policy ON public.subscriptions
   FOR INSERT WITH CHECK (
     public.is_platform_admin()
-    OR user_id = public.current_merchant_user_id()
   );
 
 DROP POLICY IF EXISTS sub_update_policy ON public.subscriptions;
 CREATE POLICY sub_update_policy ON public.subscriptions
   FOR UPDATE USING (
     public.is_platform_admin()
-    OR user_id = public.current_merchant_user_id()
   )
   WITH CHECK (
     public.is_platform_admin()
-    OR user_id = public.current_merchant_user_id()
   );
 
 DROP POLICY IF EXISTS sub_delete_policy ON public.subscriptions;
@@ -1854,4 +1854,491 @@ $$;
 REVOKE ALL ON FUNCTION public.admin_prune_archived_records(TEXT, TIMESTAMPTZ, TEXT[], TEXT, TEXT, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.admin_prune_archived_records(TEXT, TIMESTAMPTZ, TEXT[], TEXT, TEXT, TEXT) TO authenticated;
 
+-- ============================================================================
+-- 14. Master Item Catalog (Two-Layer Separation: Shared Definitions + Isolated Branch Stocks)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.master_items (
+  global_id TEXT PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  code TEXT NOT NULL DEFAULT '',
+  barcode TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  active_ingredient TEXT NOT NULL DEFAULT '',
+  category_id TEXT,
+  base_unit TEXT NOT NULL DEFAULT 'حبة',
+  item_type TEXT NOT NULL DEFAULT 'normal',
+  extra_units_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  unified_sell_price NUMERIC(14,2),
+  is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  sync_flag INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_master_items_owner ON public.master_items(user_id, is_archived, updated_at DESC);
+
+ALTER TABLE public.master_items ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS master_items_select_tenant ON public.master_items;
+CREATE POLICY master_items_select_tenant ON public.master_items
+  FOR SELECT USING (
+    auth.uid() = user_id OR public.is_platform_admin()
+  );
+
+DROP POLICY IF EXISTS master_items_write_admin ON public.master_items;
+CREATE POLICY master_items_write_admin ON public.master_items
+  FOR INSERT WITH CHECK (
+    auth.uid() = user_id OR public.is_platform_admin()
+  );
+
+DROP POLICY IF EXISTS master_items_update_admin ON public.master_items;
+CREATE POLICY master_items_update_admin ON public.master_items
+  FOR UPDATE USING (
+    auth.uid() = user_id OR public.is_platform_admin()
+  ) WITH CHECK (
+    auth.uid() = user_id OR public.is_platform_admin()
+  );
+
+GRANT SELECT, INSERT, UPDATE ON public.master_items TO authenticated;
+
+CREATE TABLE IF NOT EXISTS public.branch_item_stocks (
+  id TEXT PRIMARY KEY,
+  global_id TEXT NOT NULL REFERENCES public.master_items(global_id) ON DELETE RESTRICT,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL,
+  stock_by_warehouse_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  reorder_level NUMERIC(14,4) NOT NULL DEFAULT 0,
+  cost_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  sell_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  min_sell_price NUMERIC(14,2),
+  max_sell_price NUMERIC(14,2),
+  expiry_date TEXT,
+  sync_flag INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, branch_id, global_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_branch_item_stocks_scope ON public.branch_item_stocks(user_id, branch_id, updated_at DESC);
+
+ALTER TABLE public.branch_item_stocks ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS branch_item_stocks_select_tenant ON public.branch_item_stocks;
+CREATE POLICY branch_item_stocks_select_tenant ON public.branch_item_stocks
+  FOR SELECT USING (
+    auth.uid() = user_id OR public.is_platform_admin()
+  );
+
+DROP POLICY IF EXISTS branch_item_stocks_insert_tenant ON public.branch_item_stocks;
+CREATE POLICY branch_item_stocks_insert_tenant ON public.branch_item_stocks
+  FOR INSERT WITH CHECK (
+    auth.uid() = user_id OR public.is_platform_admin()
+  );
+
+DROP POLICY IF EXISTS branch_item_stocks_update_tenant ON public.branch_item_stocks;
+CREATE POLICY branch_item_stocks_update_tenant ON public.branch_item_stocks
+  FOR UPDATE USING (
+    auth.uid() = user_id OR public.is_platform_admin()
+  ) WITH CHECK (
+    auth.uid() = user_id OR public.is_platform_admin()
+  );
+
+GRANT SELECT, INSERT, UPDATE ON public.branch_item_stocks TO authenticated;
+
+-- ============================================================================
+-- 15. Strict Server-Side Subscription Governance, Trial Trigger,
+--     Branch Pull Checkpoints, Safe Soft-Delete & Full Authenticated GRANTs
+-- ============================================================================
+
+-- 15.1 Platform-level registration default (controlled strictly by developer)
+CREATE TABLE IF NOT EXISTS public.platform_settings (
+  key TEXT PRIMARY KEY,
+  value_text TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.platform_settings ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS platform_settings_admin_only ON public.platform_settings;
+CREATE POLICY platform_settings_admin_only ON public.platform_settings
+  FOR ALL USING (public.is_platform_admin()) WITH CHECK (public.is_platform_admin());
+GRANT SELECT, INSERT, UPDATE ON public.platform_settings TO authenticated;
+
+INSERT INTO public.platform_settings (key, value_text)
+VALUES ('default_new_subscriber_mode', 'trial_14_days')
+ON CONFLICT (key) DO NOTHING;
+
+-- 15.2 Track last_pulled_at on every active branch (Archive-Then-Prune safety)
+ALTER TABLE public.branches
+  ADD COLUMN IF NOT EXISTS last_pulled_at TIMESTAMPTZ;
+
+ALTER TABLE public.subscriptions
+  ADD COLUMN IF NOT EXISTS subscription_mode TEXT NOT NULL DEFAULT 'cloud_and_drive';
+
+-- 15.3 Server-side helper: verifies whether a tenant is allowed to sync to cloud
+CREATE OR REPLACE FUNCTION public.is_tenant_cloud_sync_allowed(
+  p_tenant_id TEXT DEFAULT '',
+  p_user_id TEXT DEFAULT ''
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    public.is_platform_admin()
+    OR EXISTS (
+      SELECT 1
+      FROM public.subscriptions s
+      WHERE (
+        (COALESCE(NULLIF(p_tenant_id, ''), public.current_tenant_id()) <> ''
+          AND s.tenant_id = COALESCE(NULLIF(p_tenant_id, ''), public.current_tenant_id()))
+        OR (COALESCE(NULLIF(p_user_id, ''), public.current_merchant_user_id()) <> ''
+          AND s.user_id = COALESCE(NULLIF(p_user_id, ''), public.current_merchant_user_id()))
+      )
+      AND s.status IN ('active', 'trial')
+      AND COALESCE(s.subscription_mode, 'cloud_and_drive') <> 'drive_only'
+      AND (
+        COALESCE(s.end_date, '') = ''
+        OR s.end_date >= TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD')
+      )
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_tenant_cloud_sync_allowed(TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_tenant_cloud_sync_allowed(TEXT, TEXT) TO authenticated;
+
+-- 15.4 Branch pull checkpoint RPC (records when an active branch pulled latest rows)
+CREATE OR REPLACE FUNCTION public.record_branch_pull_checkpoint(p_branch_id TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_bid TEXT := TRIM(COALESCE(p_branch_id, ''));
+BEGIN
+  IF v_bid = '' THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'معرّف الفرع مطلوب.');
+  END IF;
+
+  UPDATE public.branches
+  SET last_pulled_at = NOW(), updated_at = NOW()
+  WHERE id = v_bid
+    AND (
+      public.is_platform_admin()
+      OR user_id = public.current_merchant_user_id()
+      OR (tenant_id <> '' AND tenant_id = public.current_tenant_id())
+    );
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'الفرع غير موجود أو غير مصرح.');
+  END IF;
+
+  RETURN jsonb_build_object('ok', TRUE, 'branch_id', v_bid, 'last_pulled_at', NOW());
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_branch_pull_checkpoint(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.record_branch_pull_checkpoint(TEXT) TO authenticated;
+
+-- 15.5 Auto-register every newly signed-up auth.users row as 14-day trial or pending manual activation
+CREATE OR REPLACE FUNCTION public.handle_new_auth_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_mode TEXT := 'trial_14_days';
+  v_status TEXT := 'trial';
+  v_plan TEXT := 'trial';
+  v_sub_mode TEXT := 'cloud_and_drive';
+  v_today TEXT := TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD');
+  v_end TEXT := TO_CHAR(CURRENT_DATE + INTERVAL '14 days', 'YYYY-MM-DD');
+  v_email TEXT := LOWER(COALESCE(NEW.email, ''));
+  v_phone TEXT := COALESCE(NEW.phone, '');
+  v_meta_name TEXT := COALESCE(NEW.raw_user_meta_data ->> 'full_name', NEW.raw_user_meta_data ->> 'company_name', 'مشترك جديد');
+BEGIN
+  -- Skip platform super admin accounts
+  IF EXISTS (SELECT 1 FROM public.platform_admins pa WHERE LOWER(pa.email) = v_email AND v_email <> '') THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT COALESCE(ps.value_text, 'trial_14_days')
+  INTO v_mode
+  FROM public.platform_settings ps
+  WHERE ps.key = 'default_new_subscriber_mode'
+  LIMIT 1;
+
+  IF v_mode = 'pending_manual_activation' THEN
+    v_status := 'pending';
+    v_plan := 'trial';
+    v_sub_mode := 'drive_only';
+    v_end := v_today;
+  END IF;
+
+  INSERT INTO public.subscriptions (
+    id, tenant_id, user_id, office_name, owner_name, phone,
+    plan, max_branches, amount, start_date, end_date, status,
+    subscription_mode, notes, sync_flag, last_sync_time
+  ) VALUES (
+    'sub-' || replace(gen_random_uuid()::text, '-', ''),
+    NEW.id::text,
+    NEW.id::text,
+    v_meta_name,
+    v_meta_name,
+    v_phone,
+    v_plan,
+    2,
+    0,
+    v_today,
+    v_end,
+    v_status,
+    v_sub_mode,
+    'تسجيل تلقائي — خاضع لإدارة المطوّر اليدوية',
+    1,
+    EXTRACT(EPOCH FROM NOW())::bigint * 1000
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_on_auth_user_created ON auth.users;
+CREATE TRIGGER trg_on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW
+  EXECUTE FUNCTION public.handle_new_auth_user();
+
+-- 15.6 Developer-only RPC to safely mutate subscription status/plan/mode on server
+CREATE OR REPLACE FUNCTION public.admin_upsert_subscription(
+  p_tenant_id TEXT,
+  p_status TEXT,
+  p_plan TEXT,
+  p_subscription_mode TEXT,
+  p_end_date TEXT,
+  p_max_branches INTEGER DEFAULT 3,
+  p_amount NUMERIC DEFAULT 0,
+  p_notes TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tid TEXT := TRIM(COALESCE(p_tenant_id, ''));
+  v_mode TEXT := CASE WHEN p_subscription_mode = 'drive_only' THEN 'drive_only' ELSE 'cloud_and_drive' END;
+  v_existing_id TEXT;
+BEGIN
+  IF NOT public.is_platform_admin() THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'هذه العملية محصورة بحساب المطوّر العام فقط.');
+  END IF;
+  IF v_tid = '' THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'معرّف المشترك مطلوب.');
+  END IF;
+
+  SELECT id INTO v_existing_id
+  FROM public.subscriptions
+  WHERE tenant_id = v_tid OR user_id = v_tid
+  ORDER BY updated_at DESC
+  LIMIT 1;
+
+  IF v_existing_id IS NOT NULL THEN
+    UPDATE public.subscriptions
+    SET
+      status = COALESCE(NULLIF(TRIM(p_status), ''), status),
+      plan = COALESCE(NULLIF(TRIM(p_plan), ''), plan),
+      subscription_mode = v_mode,
+      end_date = COALESCE(NULLIF(TRIM(p_end_date), ''), end_date),
+      max_branches = GREATEST(1, COALESCE(p_max_branches, max_branches)),
+      amount = COALESCE(p_amount, amount),
+      notes = COALESCE(p_notes, notes),
+      updated_at = NOW(),
+      last_sync_time = EXTRACT(EPOCH FROM NOW())::bigint * 1000
+    WHERE id = v_existing_id;
+  ELSE
+    INSERT INTO public.subscriptions (
+      id, tenant_id, user_id, plan, status, subscription_mode,
+      start_date, end_date, max_branches, amount, notes, last_sync_time
+    ) VALUES (
+      'sub-' || replace(gen_random_uuid()::text, '-', ''),
+      v_tid, v_tid,
+      COALESCE(NULLIF(TRIM(p_plan), ''), 'trial'),
+      COALESCE(NULLIF(TRIM(p_status), ''), 'pending'),
+      v_mode,
+      TO_CHAR(CURRENT_DATE, 'YYYY-MM-DD'),
+      COALESCE(NULLIF(TRIM(p_end_date), ''), TO_CHAR(CURRENT_DATE + INTERVAL '14 days', 'YYYY-MM-DD')),
+      GREATEST(1, COALESCE(p_max_branches, 3)),
+      COALESCE(p_amount, 0),
+      COALESCE(p_notes, ''),
+      EXTRACT(EPOCH FROM NOW())::bigint * 1000
+    );
+  END IF;
+
+  RETURN jsonb_build_object('ok', TRUE, 'tenant_id', v_tid, 'subscription_mode', v_mode, 'status', p_status, 'saved_at', NOW());
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.admin_upsert_subscription(TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, NUMERIC, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.admin_upsert_subscription(TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, NUMERIC, TEXT) TO authenticated;
+
+-- 15.7 Harden admin_prune_archived_records: enforce 48h minimum retention + active branch pull check
+CREATE OR REPLACE FUNCTION public.admin_prune_archived_records(
+  p_table TEXT,
+  p_before_iso TIMESTAMPTZ,
+  p_record_ids TEXT[],
+  p_tenant_id TEXT DEFAULT '',
+  p_expected_sha256 TEXT DEFAULT '',
+  p_notes TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean_tbl TEXT := LOWER(TRIM(COALESCE(p_table, '')));
+  v_clean_tenant TEXT := TRIM(COALESCE(p_tenant_id, ''));
+  v_hash TEXT := TRIM(COALESCE(p_expected_sha256, ''));
+  v_min_cutoff TIMESTAMPTZ := NOW() - INTERVAL '48 hours';
+  v_unpulled_branches INTEGER := 0;
+  v_deleted INTEGER := 0;
+  v_log_id TEXT := 'arc-' || replace(gen_random_uuid()::text, '-', '');
+BEGIN
+  IF NOT public.is_platform_admin() THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'غير مصرح — للمطوّر العام فقط.');
+  END IF;
+
+  IF NOT public.is_archivable_sync_table(v_clean_tbl) THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'ممنوع حذف السجلات من الجداول الأساسية المحمية.');
+  END IF;
+
+  IF p_before_iso > v_min_cutoff THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'يُمنع حذف بيانات اليوم أو آخر 48 ساعة حمايةً للفروع.');
+  END IF;
+
+  -- Verify no active branch lags behind cutoff before deleting cloud records
+  SELECT COUNT(*)
+  INTO v_unpulled_branches
+  FROM public.branches b
+  WHERE b.is_active = TRUE
+    AND (v_clean_tenant = '' OR b.tenant_id = v_clean_tenant OR b.user_id = v_clean_tenant)
+    AND (b.last_pulled_at IS NULL OR b.last_pulled_at < p_before_iso);
+
+  IF v_unpulled_branches > 0 THEN
+    RETURN jsonb_build_object(
+      'ok', FALSE,
+      'error', 'لا يمكن الحذف السحابي حالياً: يوجد (' || v_unpulled_branches || ') فرع نشط لم يسحب هذه البيانات بعد.'
+    );
+  END IF;
+
+  IF p_record_ids IS NULL OR COALESCE(array_length(p_record_ids, 1), 0) = 0 THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'قائمة معرّفات السجلات المؤرشفة فارغة.');
+  END IF;
+
+  IF LENGTH(v_hash) < 32 THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'يجب تمرير بصمة SHA-256 للأرشيف المحلي قبل الحذف من السحابة.');
+  END IF;
+
+  IF v_clean_tenant <> '' THEN
+    EXECUTE format(
+      'DELETE FROM public.%I
+       WHERE id = ANY($1)
+         AND updated_at < $2
+         AND (tenant_id = $3 OR user_id = $3)',
+      v_clean_tbl
+    ) USING p_record_ids, p_before_iso, v_clean_tenant;
+  ELSE
+    EXECUTE format(
+      'DELETE FROM public.%I
+       WHERE id = ANY($1)
+         AND updated_at < $2',
+      v_clean_tbl
+    ) USING p_record_ids, p_before_iso;
+  END IF;
+
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+
+  INSERT INTO public.admin_archive_logs (
+    id, table_name, tenant_id, cutoff_before, archived_count, deleted_count,
+    checksum_sha256, executed_by, notes
+  ) VALUES (
+    v_log_id, v_clean_tbl, v_clean_tenant, p_before_iso,
+    array_length(p_record_ids, 1), v_deleted,
+    v_hash, COALESCE(public.current_user_email(), 'platform_admin'),
+    COALESCE(p_notes, 'Offloaded to developer device (.alkarchive)')
+  );
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'log_id', v_log_id,
+    'table_name', v_clean_tbl,
+    'deleted_count', v_deleted
+  );
+END;
+$$;
+
+-- 15.8 Enforce explicit GRANTs for authenticated + subscription-active check on all 39 sync tables
+DO $$
+DECLARE
+  tbl TEXT;
+  all_sync_tables TEXT[] := ARRAY[
+    'users', 'branches', 'warehouses', 'cashboxes', 'employees', 'roles',
+    'regions', 'customer_groups', 'special_groups', 'accounts', 'budgets', 'currencies',
+    'customers', 'suppliers', 'inventory_items', 'product_ledger',
+    'warehouse_entries', 'opening_balances', 'invoices', 'returns', 'quotes',
+    'expenses', 'remittances', 'checks', 'cash_transfers', 'stock_transfers',
+    'customer_transfers', 'daily_shift_closings', 'transfer_reconciliations',
+    'branch_approvals', 'journal_entries', 'stock_requests',
+    'attendance_records', 'holidays', 'stocktake_reports',
+    'reminders', 'network_partners', 'ticker_announcements', 'message_logs'
+  ];
+BEGIN
+  FOREACH tbl IN ARRAY all_sync_tables LOOP
+    IF EXISTS (
+      SELECT 1 FROM information_schema.tables
+      WHERE table_schema = 'public' AND table_name = tbl
+    ) THEN
+      -- Safe UUID global_id column check (no empty-string comparison)
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO authenticated;', tbl);
+      EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', tbl);
+
+      EXECUTE format('DROP POLICY IF EXISTS tenant_insert_%I ON public.%I;', tbl, tbl);
+      EXECUTE format(
+        'CREATE POLICY tenant_insert_%I ON public.%I FOR INSERT WITH CHECK (
+          public.is_platform_admin()
+          OR (
+            (user_id = public.current_merchant_user_id() OR (tenant_id <> '''' AND tenant_id = public.current_tenant_id()))
+            AND public.is_tenant_cloud_sync_allowed(tenant_id, user_id)
+          )
+        );',
+        tbl, tbl
+      );
+
+      EXECUTE format('DROP POLICY IF EXISTS tenant_update_%I ON public.%I;', tbl, tbl);
+      EXECUTE format(
+        'CREATE POLICY tenant_update_%I ON public.%I FOR UPDATE USING (
+          public.is_platform_admin()
+          OR user_id = public.current_merchant_user_id()
+          OR (tenant_id <> '''' AND tenant_id = public.current_tenant_id())
+        ) WITH CHECK (
+          public.is_platform_admin()
+          OR (
+            (user_id = public.current_merchant_user_id() OR (tenant_id <> '''' AND tenant_id = public.current_tenant_id()))
+            AND public.is_tenant_cloud_sync_allowed(tenant_id, user_id)
+          )
+        );',
+        tbl, tbl
+      );
+    END IF;
+  END LOOP;
+END $$;
+
+GRANT SELECT ON public.subscriptions TO authenticated;
+GRANT ALL ON public.subscriptions TO service_role;
+
 NOTIFY pgrst, 'reload schema';
+

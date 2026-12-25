@@ -4,6 +4,7 @@ import {
   BUILTIN_ROLE_TEMPLATES,
   buildAssignmentFromTemplate,
   checkUserDiscountLimit,
+  filterWarehousesForUser,
   formatSmartCode,
   generateBranchPrefixAndRange,
   generateNextBranchCode,
@@ -245,4 +246,27 @@ describe('rbacNumbering — Per-Branch RBAC, Ledger-Transfer Opening Balances & 
     assert.ok(inv1.endsWith('01000'), `Expected branch 1 invoice to start at 1000, got ${inv1}`);
     assert.ok(inv2.endsWith('200000'), `Expected branch 2 invoice to start at 200000, got ${inv2}`);
   });
+
+  it('filters warehouses strictly by assignedUserIds while preserving admin full access', () => {
+    const warehouses = [
+      { id: 'wh-open', name: 'عام' },
+      { id: 'wh-empty', name: 'للجميع', assignedUserIds: [] },
+      { id: 'wh-u1', name: 'مخزن المستخدم 1', assignedUserIds: ['u-1'] },
+      { id: 'wh-u2', name: 'مخزن المستخدم 2', assignedUserIds: ['u-2'] },
+    ];
+    assert.deepEqual(
+      filterWarehousesForUser(warehouses, { id: 'admin-1', role: 'admin' }).map((w) => w.id),
+      ['wh-open', 'wh-empty', 'wh-u1', 'wh-u2']
+    );
+    assert.deepEqual(
+      filterWarehousesForUser(warehouses, { id: 'u-1', role: 'trusted' }).map((w) => w.id),
+      ['wh-open', 'wh-empty', 'wh-u1']
+    );
+    assert.deepEqual(
+      filterWarehousesForUser(warehouses, { id: 'u-3', role: 'junior' }).map((w) => w.id),
+      ['wh-open', 'wh-empty']
+    );
+    assert.deepEqual(filterWarehousesForUser(warehouses, null), []);
+  });
 });
+

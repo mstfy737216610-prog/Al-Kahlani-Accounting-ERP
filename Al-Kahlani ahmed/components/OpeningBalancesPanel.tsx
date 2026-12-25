@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { BookOpenCheck, Coins, Info, Package, Plus, Trash2, Users } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { filterByBranch, formatMoney } from '../utils/rules';
-import { hasBranchPermission } from '../utils/rbacNumbering';
+import { filterWarehousesForUser, hasBranchPermission } from '../utils/rbacNumbering';
 
 export function OpeningBalancesPanel() {
   const {
@@ -64,7 +64,10 @@ export function OpeningBalancesPanel() {
 
   const visibleWarehouses = useMemo(() => {
     if (!currentUser) return [];
-    return filterByBranch(state.warehouses, activeBranchId, currentUser.role, currentUser.branchId);
+    return filterWarehousesForUser(
+      filterByBranch(state.warehouses, activeBranchId, currentUser.role, currentUser.branchId),
+      currentUser
+    );
   }, [state.warehouses, activeBranchId, currentUser]);
 
   const records = useMemo(() => {

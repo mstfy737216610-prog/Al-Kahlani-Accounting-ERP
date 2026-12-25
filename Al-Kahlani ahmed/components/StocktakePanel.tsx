@@ -25,6 +25,7 @@ import {
 } from '../utils/attendanceExpenseStocktake';
 import { buildWhatsAppUrl, getBranchPrintHeader, getResolvedAlertSchedule } from '../utils/erpHelpers';
 import { formatMoney, scopeByBranch } from '../utils/rules';
+import { filterWarehousesForUser } from '../utils/rbacNumbering';
 import { PrintPreviewModal } from './PrintPreviewModal';
 
 interface DraftLineState {
@@ -65,8 +66,11 @@ export function StocktakePanel({ focusReportId }: { focusReportId?: string }) {
 
   const availableWarehouses = useMemo(() => {
     if (!currentUser) return [];
-    if (isAdmin && activeBranchId === 'all') return state.warehouses;
-    return state.warehouses.filter((w) => w.branchId === workingBranchId);
+    const branchList =
+      isAdmin && activeBranchId === 'all'
+        ? state.warehouses
+        : state.warehouses.filter((w) => w.branchId === workingBranchId);
+    return filterWarehousesForUser(branchList, currentUser);
   }, [state.warehouses, currentUser, isAdmin, activeBranchId, workingBranchId]);
 
   useEffect(() => {
@@ -625,7 +629,7 @@ export function StocktakePanel({ focusReportId }: { focusReportId?: string }) {
                       onClick={() => setActiveReport(r)}
                       className={`w-full text-right p-3.5 transition-colors cursor-pointer block ${
                         selected
-                          ? 'bg-brand-50 dark:bg-emerald-950/30 border-r-4 border-brand-600'
+                          ? 'bg-sky-50/90 dark:bg-sky-950/35 ring-1 ring-inset ring-sky-300 dark:ring-sky-700'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                       }`}
                     >

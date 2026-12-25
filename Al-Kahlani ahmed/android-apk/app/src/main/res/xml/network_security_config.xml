@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- منع أي اتصال غير مشفّر (HTTP) نهائياً على مستوى التطبيق -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <!-- الاعتماد على شهادات النظام الموثوقة فقط لمنع اعتراض proxy/MITM من شهادات المستخدم -->
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!--
+        تثبيت النطاق السحابي للمزامنة (Strict TLS + System Anchors Only)
+        لإضافة بصمات SPKI Certificate Pinning المباشرة عند تفعيل شهادة مخصّصة:
+        استخرج البصمة بأمر:
+          openssl s_client -servername ysgiftuthmsztoedqeyy.supabase.co -connect ysgiftuthmsztoedqeyy.supabase.co:443 </dev/null 2>/dev/null \
+            | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der \
+            | openssl dgst -sha256 -binary | openssl enc -base64
+        ثم أضف داخل <domain-config>:
+          <pin-set expiration="2028-12-31">
+              <pin digest="SHA-256">PRIMARY_SPKI_PIN_BASE64=</pin>
+              <pin digest="SHA-256">BACKUP_CA_SPKI_PIN_BASE64=</pin>
+          </pin-set>
+        ملاحظة مهمة: ضع دائماً بصمة احتياطية (Backup CA Pin) حتى لا يتوقف الاتصال عند تجديد الشهادة تلقائياً.
+    -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">ysgiftuthmsztoedqeyy.supabase.co</domain>
+        <domain includeSubdomains="true">supabase.co</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

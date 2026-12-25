@@ -3,6 +3,7 @@ import {
   BarChart3,
   Check,
   FileSpreadsheet,
+  FileText,
   Layers,
   Pencil,
   Plus,
@@ -17,10 +18,12 @@ import { useStore } from '../context/StoreContext';
 import { DEFAULT_BRAND_LOGO } from '../assets/brandLogo';
 import type { InventoryItem, ItemExtraUnit, ItemType, ItemUnit, SpecialItemGroup, UnitDisplayMode } from '../types/accounting';
 import { getBranchPrintHeader, normalizeArabicText } from '../utils/erpHelpers';
-import { hasBranchPermission } from '../utils/rbacNumbering';
+import { filterWarehousesForUser, hasBranchPermission } from '../utils/rbacNumbering';
 import { formatInventoryStockUnit, formatMixedUnitBreakdown } from '../utils/inventoryUnitsService';
 import { formatMoney, getItemTotalStock, scopeByBranch } from '../utils/rules';
+import { canMutateMasterCatalog, filterItemStocksForBranch } from '../utils/masterCatalogService';
 import { ExcelImportModal } from './ExcelImportModal';
+import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 
 function BarcodeBars({ code }: { code: string }) {
   const bars: Array<{ x: number; w: number }> = [];
@@ -55,6 +58,8 @@ export function InventoryView() {
     state,
     currentUser,
     activeBranchId,
+    setActiveBranchId,
+    setActiveNav,
     workingBranchId,
     saveItem,
     deleteItem,
@@ -126,6 +131,7 @@ export function InventoryView() {
 
   // Item modal state
   const [itemModalOpen, setItemModalOpen] = useState(false);
+  const [itemModalTab, setItemModalTab] = useState<'basic' | 'pricing' | 'units'>('basic');
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [itemCode, setItemCode] = useState('');
   const [itemBarcode, setItemBarcode] = useState('');
@@ -166,17 +172,28 @@ export function InventoryView() {
 
   const symbol = state.settings.currencySymbol;
   const workingWarehouses = useMemo(
-    () => state.warehouses.filter((w) => w.branchId === workingBranchId),
-    [state.warehouses, workingBranchId]
+    () =>
+      filterWarehousesForUser(
+        state.warehouses.filter((w) => w.branchId === workingBranchId),
+        currentUser
+      ),
+    [state.warehouses, workingBranchId, currentUser]
   );
   const workingSpecialGroups = useMemo(
     () => state.specialGroups.filter((g) => g.branchId === workingBranchId),
     [state.specialGroups, workingBranchId]
   );
 
+  const branchWarehouseIds = useMemo(
+    () => new Set(state.warehouses.filter((w) => w.branchId === workingBranchId).map((w) => w.id)),
+    [state.warehouses, workingBranchId]
+  );
+
   const scopedItems = useMemo(() => {
     if (!currentUser) return [];
     const list = scopeByBranch(state.items, activeBranchId, currentUser.role, currentUser.branchId)
+      .filter((i) => !i.isArchived)
+      .map((i) => filterItemStocksForBranch(i, branchWarehouseIds, currentUser.role))
       .filter((i) => {
         if (filterSpecial === 'special') return Boolean(i.specialGroupId);
         if (filterSpecial === 'low') return getItemTotalStock(i) <= i.reorderLevel;
@@ -209,7 +226,7 @@ export function InventoryView() {
           return (a.name || '').localeCompare(b.name || '', 'ar');
       }
     });
-  }, [state.items, activeBranchId, currentUser, filterSpecial, search, sortBy]);
+  }, [state.items, activeBranchId, currentUser, filterSpecial, search, sortBy, branchWarehouseIds]);
 
   const workingBranch = state.branches.find((b) => b.id === workingBranchId) ?? null;
   const branchHeader = getBranchPrintHeader(workingBranch, state.settings, DEFAULT_BRAND_LOGO);
@@ -221,8 +238,10 @@ export function InventoryView() {
 
   const allScopedItems = useMemo(() => {
     if (!currentUser) return [];
-    return scopeByBranch(state.items, activeBranchId, currentUser.role, currentUser.branchId);
-  }, [state.items, activeBranchId, currentUser]);
+    return scopeByBranch(state.items, activeBranchId, currentUser.role, currentUser.branchId)
+      .filter((i) => !i.isArchived)
+      .map((i) => filterItemStocksForBranch(i, branchWarehouseIds, currentUser.role));
+  }, [state.items, activeBranchId, currentUser, branchWarehouseIds]);
 
   const barcodeItems = useMemo(() => {
     const q = barcodeSearch.trim().toLowerCase();
@@ -260,6 +279,7 @@ export function InventoryView() {
     setSpecialGroupId('');
     setOpeningQty('0');
     setOpeningWhId(workingWarehouses[0]?.id ?? '');
+    setItemModalTab('basic');
     setItemModalOpen(true);
   };
 
@@ -285,6 +305,7 @@ export function InventoryView() {
     setReorderLevel(String(itm.reorderLevel));
     setExpiryDate(itm.expiryDate ?? '');
     setSpecialGroupId(itm.specialGroupId ?? '');
+    setItemModalTab('basic');
     setItemModalOpen(true);
   };
 
@@ -417,19 +438,65 @@ export function InventoryView() {
 
   if (!currentUser) return null;
 
-  const canManageItems = hasBranchPermission(currentUser, workingBranchId, 'canManageItems');
-  const canManageUnitsAndGroups =
-    currentUser.role === 'admin' ||
-    hasBranchPermission(currentUser, workingBranchId, 'canManageUnitsAndGroups');
+  const isCatalogAdmin = canMutateMasterCatalog(currentUser.role);
+  const canManageItems = isCatalogAdmin;
+  const canManageUnitsAndGroups = isCatalogAdmin;
   const canImportExcel =
     currentUser.role === 'admin' ||
     hasBranchPermission(currentUser, workingBranchId, 'canImportExcel');
-  const canEditItem = canManageItems || hasBranchPermission(currentUser, workingBranchId, 'canEdit');
-  const canDeleteItem = canManageItems || hasBranchPermission(currentUser, workingBranchId, 'canDelete');
+  const canEditItem = isCatalogAdmin;
+  const canDeleteItem = isCatalogAdmin;
   const canViewCost = currentUser.role === 'admin' || Boolean(currentUser.canViewCostPrice);
 
   return (
     <div className="space-y-4">
+      <AdminBranchScopeBar
+        isAdmin={currentUser.role === 'admin'}
+        branches={state.branches}
+        value={currentUser.role === 'admin' ? activeBranchId : currentUser.branchId}
+        onChange={(bid) => setActiveBranchId(bid)}
+        sectionLabel="الأصناف والأسعار"
+        onOpenReports={() =>
+          jumpToRecord({
+            nav: 'reports',
+            tab: 'inventory_valuation',
+            branchId: currentUser.role === 'admin' ? activeBranchId : currentUser.branchId,
+          })
+        }
+        reportsLabel="كشف جرد المخزون"
+        className="no-print"
+      />
+      {/* Master Item Catalog Notice + Unified Pricing Toggle (Item 18) */}
+      <div
+        data-testid="master-catalog-banner"
+        className={`no-print px-3.5 py-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+          isCatalogAdmin
+            ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+            : 'bg-sky-50/80 dark:bg-sky-950/30 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-200'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          <span className="leading-snug">
+            {isCatalogAdmin
+              ? 'الدليل المركزي الموحّد للأصناف والوحدات: أي صنف تضيفه أو تعدّل وحداته يعمَّم تلقائياً على جميع فروع الشركة دون المساس بكمياتها أو أسعارها المحلية.'
+              : 'عرض الدليل المركزي الموحّد: جميع أسماء الأصناف والوحدات متاحة مباشرة للفواتير والجرد دون إظهار كميات الفروع الأخرى (إضافة وتعديل الأسماء والوحدات محصور في الأدمن فقط).'}
+          </span>
+        </div>
+        {isCatalogAdmin && (
+          <label className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 cursor-pointer shrink-0 font-bold text-[11px]">
+            <input
+              type="checkbox"
+              data-testid="unified-pricing-toggle"
+              checked={Boolean(state.settings.unifiedItemPricingEnabled)}
+              onChange={(e) => updateSettings({ unifiedItemPricingEnabled: e.target.checked })}
+              className="accent-emerald-600"
+            />
+            <span>توحيد سعر البيع لجميع الفروع</span>
+          </label>
+        )}
+      </div>
+
       {/* Domain Tabs strictly for Items */}
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg overflow-x-auto max-w-full">
@@ -861,6 +928,23 @@ export function InventoryView() {
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          title="كشف وسجل حركة الصنف"
+                          aria-label={`كشف حركة ${itm.name}`}
+                          onClick={() =>
+                            jumpToRecord({
+                              nav: 'reports',
+                              tab: 'single_item_trace',
+                              branchId: itm.branchId,
+                              recordId: itm.id,
+                            })
+                          }
+                          className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>كشف</span>
+                        </button>
                         {canEditItem && (
                           <button
                             type="button"
@@ -997,6 +1081,23 @@ export function InventoryView() {
                         </td>
                         <td className="py-1.5 px-3">
                           <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              title="كشف وسجل حركة الصنف"
+                              aria-label={`كشف حركة ${itm.name}`}
+                              onClick={() =>
+                                jumpToRecord({
+                                  nav: 'reports',
+                                  tab: 'single_item_trace',
+                                  branchId: itm.branchId,
+                                  recordId: itm.id,
+                                })
+                              }
+                              className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>كشف</span>
+                            </button>
                             {canEditItem && (
                               <button
                                 type="button"
@@ -1353,6 +1454,7 @@ export function InventoryView() {
                       {canViewCost && <th className="text-left py-2.5 px-3 font-medium">التكلفة</th>}
                       <th className="text-left py-2.5 px-3 font-medium">سعر البيع</th>
                       <th className="text-left py-2.5 px-3 font-medium">القيمة بالبيع</th>
+                      <th className="text-center py-2.5 px-2 font-medium no-print">الكشف</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1373,6 +1475,23 @@ export function InventoryView() {
                           <td className="py-2 px-3 text-left num font-bold">
                             {formatMoney(qty * itm.sellPrice, symbol)}
                           </td>
+                          <td className="py-2 px-2 text-center no-print">
+                            <button
+                              type="button"
+                              title="كشف وسجل حركة الصنف"
+                              onClick={() =>
+                                jumpToRecord({
+                                  nav: 'reports',
+                                  tab: 'single_item_trace',
+                                  branchId: itm.branchId,
+                                  recordId: itm.id,
+                                })
+                              }
+                              className="px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                            >
+                              كشف
+                            </button>
+                          </td>
                         </tr>
                       );
                     })}
@@ -1384,373 +1503,438 @@ export function InventoryView() {
         </div>
       )}
 
-      {/* Add/Edit Item Modal */}
+      {/* Add/Edit Item Modal (Compact Tabbed) */}
       {itemModalOpen && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/55"
+        >
           <form
             onSubmit={handleSaveItem}
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-xl p-5 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+            data-testid="item-editor-modal"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl w-full max-w-2xl shadow-2xl flex flex-col max-h-[86vh] overflow-hidden"
           >
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-              <h3 className="text-sm font-display font-bold">
-                {editingItem ? `تعديل صنف: ${editingItem.name}` : 'إضافة صنف (مبيد) جديد'}
+            {/* Compact Header */}
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 shrink-0">
+              <h3 className="text-sm font-display font-bold text-[#0c2747] dark:text-slate-100 truncate">
+                {editingItem ? `تعديل صنف: ${editingItem.name}` : 'إضافة صنف جديد'}
               </h3>
               <button
                 type="button"
                 aria-label="إغلاق"
                 onClick={() => setItemModalOpen(false)}
-                className="p-1 text-slate-500 cursor-pointer"
+                className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-500 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div>
-                <label htmlFor="item-name" className="block font-medium mb-1">اسم الصنف *</label>
-                <input
-                  id="item-name"
-                  type="text"
-                  value={itemName}
-                  onChange={(e) => setItemName(e.target.value)}
-                  required
-                  className="w-full h-10 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                />
-              </div>
-              <div>
-                <label htmlFor="item-unit" className="block font-medium mb-1">وحدة الصنف الأساسية *</label>
-                <input
-                  id="item-unit"
-                  list="inventory-units-datalist"
-                  value={unit}
-                  onChange={(e) => setUnit(e.target.value as ItemUnit)}
-                  placeholder="اختر أو اكتب الوحدة (مثال: عبوة، لتر...)"
-                  required
-                  className="w-full h-10 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                />
-                <datalist id="inventory-units-datalist">
-                  {availableUnits.map((u) => (
-                    <option key={u} value={u} />
-                  ))}
-                </datalist>
-              </div>
-              <div>
-                <label htmlFor="item-cost" className="block font-medium mb-1">سعر التكلفة ({symbol})</label>
-                <input
-                  id="item-cost"
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={costPrice}
-                  onChange={(e) => setCostPrice(e.target.value)}
-                  required
-                  className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                />
-              </div>
-              <div>
-                <label htmlFor="item-sell" className="block font-medium mb-1">سعر البيع ({symbol})</label>
-                <input
-                  id="item-sell"
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={sellPrice}
-                  onChange={(e) => setSellPrice(e.target.value)}
-                  required
-                  className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                />
-              </div>
-              {!editingItem && (
-                <>
-                  <div>
-                    <label htmlFor="item-opening-wh" className="block font-medium mb-1">مخزن الرصيد الافتتاحي</label>
-                    <select
-                      id="item-opening-wh"
-                      value={openingWhId}
-                      onChange={(e) => setOpeningWhId(e.target.value)}
-                      className="w-full h-10 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    >
-                      {workingWarehouses.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label htmlFor="item-opening-qty" className="block font-medium mb-1">الكمية الافتتاحية</label>
-                    <input
-                      id="item-opening-qty"
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={openingQty}
-                      onChange={(e) => setOpeningQty(e.target.value)}
-                      className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                </>
-              )}
-
-              <details className="sm:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
-                <summary className="cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-200 select-none">
-                  خيارات متقدمة (اختياري)
-                </summary>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
-                  <div>
-                    <label htmlFor="item-code" className="block font-medium mb-1">كود الصنف</label>
-                    <input
-                      id="item-code"
-                      type="text"
-                      value={itemCode}
-                      onChange={(e) => setItemCode(e.target.value)}
-                      className="w-full h-10 px-3 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-type" className="block font-medium mb-1">المجموعة / القسم</label>
-                    <input
-                      id="item-type"
-                      list="inventory-groups-datalist"
-                      value={itemType}
-                      onChange={(e) => setItemType(e.target.value as ItemType)}
-                      placeholder="اختر أو اكتب المجموعة"
-                      className="w-full h-10 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                    <datalist id="inventory-groups-datalist">
-                      {availableItemTypes.map((t) => (
-                        <option key={t} value={t} />
-                      ))}
-                    </datalist>
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="item-active-ingredient" className="block font-medium mb-1">المادة الفعالة (اختياري)</label>
-                    <input
-                      id="item-active-ingredient"
-                      type="text"
-                      value={activeIngredient}
-                      onChange={(e) => setActiveIngredient(e.target.value)}
-                      className="w-full h-10 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-barcode" className="block font-medium mb-1">الباركود (اختياري)</label>
-                    <input
-                      id="item-barcode"
-                      type="text"
-                      dir="ltr"
-                      value={itemBarcode}
-                      onChange={(e) => setItemBarcode(e.target.value)}
-                      placeholder="مثال: 628100001001"
-                      className="w-full h-10 px-3 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-reorder" className="block font-medium mb-1">حد التنبيه (إعادة الطلب)</label>
-                    <input
-                      id="item-reorder"
-                      type="number"
-                      min="0"
-                      value={reorderLevel}
-                      onChange={(e) => setReorderLevel(e.target.value)}
-                      className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-min-sell" className="block font-medium mb-1 text-amber-800 dark:text-amber-300">
-                      أدنى سعر بيع (اختياري)
-                    </label>
-                    <input
-                      id="item-min-sell"
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={minSellPrice}
-                      onChange={(e) => setMinSellPrice(e.target.value)}
-                      placeholder="اتركه فارغاً لعدم الفحص"
-                      className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-max-sell" className="block font-medium mb-1 text-orange-800 dark:text-orange-300">
-                      أعلى سعر بيع (اختياري)
-                    </label>
-                    <input
-                      id="item-max-sell"
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={maxSellPrice}
-                      onChange={(e) => setMaxSellPrice(e.target.value)}
-                      placeholder="اتركه فارغاً لعدم الفحص"
-                      className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-expiry" className="block font-medium mb-1">تاريخ الانتهاء</label>
-                    <input
-                      id="item-expiry"
-                      type="date"
-                      value={expiryDate}
-                      onChange={(e) => setExpiryDate(e.target.value)}
-                      className="w-full h-10 px-3 num bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="item-special-group" className="block font-medium mb-1">
-                      مجموعة أصناف مميزة (اختياري)
-                    </label>
-                    <select
-                      id="item-special-group"
-                      value={specialGroupId}
-                      onChange={(e) => setSpecialGroupId(e.target.value)}
-                      className="w-full h-10 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-                    >
-                      <option value="">صنف عادي (متاح لجميع العملاء)</option>
-                      {workingSpecialGroups.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name} (سماح: {g.gracePeriodDays ?? '—'} يوم · حد دين:{' '}
-                          {g.maxDebtLimit ?? '—'})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {/* Extra / Secondary Units Section (وحدات الصنف الأخرى) */}
-                  <div className="sm:col-span-2 border border-[#8fb0d4] dark:border-slate-700 rounded-[2px] p-2.5 bg-[#f3f8fe] dark:bg-slate-950/60 space-y-2">
-                    <div className="font-bold text-[#0c2747] dark:text-slate-100">
-                      وحدات الصنف الأخرى (كرتون / باكت / شدة...)
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5 items-end">
-                      <div>
-                        <label htmlFor="eu-unit" className="block text-[10px] mb-0.5">الوحدة</label>
-                        <input
-                          id="eu-unit"
-                          list="inventory-units-datalist"
-                          value={euUnit}
-                          onChange={(e) => setEuUnit(e.target.value)}
-                          placeholder="وحدة"
-                          className="erp-input w-full h-9 px-1.5 text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="eu-pack" className="block text-[10px] mb-0.5">العبوة (العدد)</label>
-                        <input
-                          id="eu-pack"
-                          type="number"
-                          min="0.01"
-                          step="any"
-                          value={euPack}
-                          onChange={(e) => setEuPack(e.target.value)}
-                          className="erp-input w-full h-9 px-2 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="eu-price" className="block text-[10px] mb-0.5">سعر البيع</label>
-                        <input
-                          id="eu-price"
-                          type="number"
-                          min="0"
-                          step="any"
-                          value={euPrice}
-                          onChange={(e) => setEuPrice(e.target.value)}
-                          placeholder="0"
-                          className="erp-input w-full h-9 px-2 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="eu-barcode" className="block text-[10px] mb-0.5">الباركود</label>
-                        <input
-                          id="eu-barcode"
-                          type="text"
-                          dir="ltr"
-                          value={euBarcode}
-                          onChange={(e) => setEuBarcode(e.target.value)}
-                          placeholder="اختياري"
-                          className="erp-input w-full h-9 px-2 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] mb-0.5">أدنى / أعلى</label>
-                        <div className="flex gap-1">
-                          <input
-                            type="number"
-                            min="0"
-                            value={euMinPrice}
-                            onChange={(e) => setEuMinPrice(e.target.value)}
-                            placeholder="أدنى"
-                            className="erp-input w-1/2 h-9 px-1 text-[10px] font-mono"
-                          />
-                          <input
-                            type="number"
-                            min="0"
-                            value={euMaxPrice}
-                            onChange={(e) => setEuMaxPrice(e.target.value)}
-                            placeholder="أعلى"
-                            className="erp-input w-1/2 h-9 px-1 text-[10px] font-mono"
-                          />
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleAddExtraUnit}
-                        className="erp-btn h-9 px-2 font-bold text-[#1b59a3] cursor-pointer"
-                      >
-                        + إضافة
-                      </button>
-                    </div>
-                    {extraUnits.length > 0 && (
-                      <div className="overflow-x-auto border border-[#b5cce6] dark:border-slate-700 bg-white dark:bg-slate-900">
-                        <table className="w-full text-[11px]">
-                          <thead>
-                            <tr>
-                              <th className="py-1 px-2 text-right">الوحدة</th>
-                              <th className="py-1 px-2 text-center">الباركود</th>
-                              <th className="py-1 px-2 text-center">العبوة</th>
-                              <th className="py-1 px-2 text-left">سعر البيع</th>
-                              <th className="py-1 px-2 text-center w-10">حذف</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {extraUnits.map((eu) => (
-                              <tr key={eu.id}>
-                                <td className="py-1 px-2 font-semibold">{eu.unitName}</td>
-                                <td className="py-1 px-2 text-center font-mono">{eu.barcode || '—'}</td>
-                                <td className="py-1 px-2 text-center font-mono">{eu.packFactor}</td>
-                                <td className="py-1 px-2 text-left font-mono font-bold">
-                                  {formatMoney(eu.sellPrice, symbol)}
-                                </td>
-                                <td className="py-1 px-2 text-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => setExtraUnits((prev) => prev.filter((x) => x.id !== eu.id))}
-                                    className="text-red-600 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5 mx-auto" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </details>
+            {/* Compact 3-Tab Switcher */}
+            <div className="flex items-center gap-1 px-4 pt-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 overflow-x-auto">
+              {(
+                [
+                  { id: 'basic', label: 'البيانات الأساسية' },
+                  { id: 'pricing', label: 'التسعير والحدود' },
+                  {
+                    id: 'units',
+                    label:
+                      extraUnits.length > 0
+                        ? `الوحدات الإضافية (${extraUnits.length})`
+                        : 'الوحدات الإضافية',
+                  },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  data-testid={`item-modal-tab-${t.id}`}
+                  onClick={() => setItemModalTab(t.id)}
+                  className={`px-3 py-1.5 text-[11.5px] font-bold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+                    itemModalTab === t.id
+                      ? 'border-[#1b59a3] text-[#0f3b6f] dark:border-sky-400 dark:text-sky-300'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
             </div>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            {/* Scrollable Body (Tight Grid) */}
+            <div className="p-4 overflow-y-auto flex-1 text-xs">
+              <div className={itemModalTab === 'basic' ? 'grid grid-cols-2 sm:grid-cols-3 gap-2.5' : 'hidden'}>
+                <div className="col-span-2 sm:col-span-2">
+                  <label htmlFor="item-name" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    اسم الصنف <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    id="item-name"
+                    type="text"
+                    value={itemName}
+                    onChange={(e) => setItemName(e.target.value)}
+                    required
+                    className="w-full h-9 px-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-unit" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    الوحدة الأساسية <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    id="item-unit"
+                    list="inventory-units-datalist"
+                    value={unit}
+                    onChange={(e) => setUnit(e.target.value as ItemUnit)}
+                    placeholder="عبوة، لتر..."
+                    required
+                    className="w-full h-9 px-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                  <datalist id="inventory-units-datalist">
+                    {availableUnits.map((u) => (
+                      <option key={u} value={u} />
+                    ))}
+                  </datalist>
+                </div>
+                <div>
+                  <label htmlFor="item-cost" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    سعر التكلفة ({symbol})
+                  </label>
+                  <input
+                    id="item-cost"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={costPrice}
+                    onChange={(e) => setCostPrice(e.target.value)}
+                    required
+                    className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-sell" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    سعر البيع ({symbol})
+                  </label>
+                  <input
+                    id="item-sell"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={sellPrice}
+                    onChange={(e) => setSellPrice(e.target.value)}
+                    required
+                    className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-code" className="block text-[11px] font-bold mb-1 text-slate-600 dark:text-slate-300">
+                    كود الصنف
+                  </label>
+                  <input
+                    id="item-code"
+                    type="text"
+                    value={itemCode}
+                    onChange={(e) => setItemCode(e.target.value)}
+                    className="w-full h-9 px-2.5 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-type" className="block text-[11px] font-bold mb-1 text-slate-600 dark:text-slate-300">
+                    المجموعة / القسم
+                  </label>
+                  <input
+                    id="item-type"
+                    list="inventory-groups-datalist"
+                    value={itemType}
+                    onChange={(e) => setItemType(e.target.value as ItemType)}
+                    placeholder="اختر أو اكتب"
+                    className="w-full h-9 px-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                  <datalist id="inventory-groups-datalist">
+                    {availableItemTypes.map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+                </div>
+                <div>
+                  <label htmlFor="item-barcode" className="block text-[11px] font-bold mb-1 text-slate-600 dark:text-slate-300">
+                    الباركود
+                  </label>
+                  <input
+                    id="item-barcode"
+                    type="text"
+                    dir="ltr"
+                    value={itemBarcode}
+                    onChange={(e) => setItemBarcode(e.target.value)}
+                    placeholder="628100001001"
+                    className="w-full h-9 px-2.5 font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-active-ingredient" className="block text-[11px] font-bold mb-1 text-slate-600 dark:text-slate-300">
+                    المادة الفعالة
+                  </label>
+                  <input
+                    id="item-active-ingredient"
+                    type="text"
+                    value={activeIngredient}
+                    onChange={(e) => setActiveIngredient(e.target.value)}
+                    className="w-full h-9 px-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                {!editingItem && (
+                  <>
+                    <div className="col-span-2 sm:col-span-2">
+                      <label htmlFor="item-opening-wh" className="block text-[11px] font-bold mb-1 text-slate-600 dark:text-slate-300">
+                        مخزن الرصيد الافتتاحي
+                      </label>
+                      <select
+                        id="item-opening-wh"
+                        value={openingWhId}
+                        onChange={(e) => setOpeningWhId(e.target.value)}
+                        className="w-full h-9 px-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                      >
+                        {workingWarehouses.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="item-opening-qty" className="block text-[11px] font-bold mb-1 text-slate-600 dark:text-slate-300">
+                        الكمية الافتتاحية
+                      </label>
+                      <input
+                        id="item-opening-qty"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={openingQty}
+                        onChange={(e) => setOpeningQty(e.target.value)}
+                        className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className={itemModalTab === 'pricing' ? 'grid grid-cols-2 sm:grid-cols-3 gap-2.5' : 'hidden'}>
+                <div>
+                  <label htmlFor="item-min-sell" className="block text-[11px] font-bold mb-1 text-amber-800 dark:text-amber-300">
+                    أدنى سعر بيع
+                  </label>
+                  <input
+                    id="item-min-sell"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={minSellPrice}
+                    onChange={(e) => setMinSellPrice(e.target.value)}
+                    placeholder="اختياري"
+                    className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-max-sell" className="block text-[11px] font-bold mb-1 text-orange-800 dark:text-orange-300">
+                    أعلى سعر بيع
+                  </label>
+                  <input
+                    id="item-max-sell"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={maxSellPrice}
+                    onChange={(e) => setMaxSellPrice(e.target.value)}
+                    placeholder="اختياري"
+                    className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-reorder" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    حد إعادة الطلب
+                  </label>
+                  <input
+                    id="item-reorder"
+                    type="number"
+                    min="0"
+                    value={reorderLevel}
+                    onChange={(e) => setReorderLevel(e.target.value)}
+                    className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="item-expiry" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    تاريخ الانتهاء
+                  </label>
+                  <input
+                    id="item-expiry"
+                    type="date"
+                    value={expiryDate}
+                    onChange={(e) => setExpiryDate(e.target.value)}
+                    className="w-full h-9 px-2.5 num font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label htmlFor="item-special-group" className="block text-[11px] font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    مجموعة أصناف مميزة (اختياري)
+                  </label>
+                  <select
+                    id="item-special-group"
+                    value={specialGroupId}
+                    onChange={(e) => setSpecialGroupId(e.target.value)}
+                    className="w-full h-9 px-2.5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                  >
+                    <option value="">صنف عادي (متاح لجميع العملاء)</option>
+                    {workingSpecialGroups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} (سماح: {g.gracePeriodDays ?? '—'} يوم · حد دين:{' '}
+                        {g.maxDebtLimit ?? '—'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className={itemModalTab === 'units' ? 'space-y-2.5' : 'hidden'}>
+                <div className="border border-slate-200 dark:border-slate-700 rounded-md p-2.5 bg-slate-50/80 dark:bg-slate-950/60 space-y-2">
+                  <div className="font-bold text-[11.5px] text-[#0c2747] dark:text-slate-100">
+                    وحدات الصنف الأخرى (كرتون / باكت / شدة...)
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5 items-end">
+                    <div>
+                      <label htmlFor="eu-unit" className="block text-[11px] mb-0.5">الوحدة</label>
+                      <input
+                        id="eu-unit"
+                        list="inventory-units-datalist"
+                        value={euUnit}
+                        onChange={(e) => setEuUnit(e.target.value)}
+                        placeholder="وحدة"
+                        className="erp-input w-full h-8.5 px-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="eu-pack" className="block text-[11px] mb-0.5">العبوة</label>
+                      <input
+                        id="eu-pack"
+                        type="number"
+                        min="0.01"
+                        step="any"
+                        value={euPack}
+                        onChange={(e) => setEuPack(e.target.value)}
+                        className="erp-input w-full h-8.5 px-2 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="eu-price" className="block text-[11px] mb-0.5">سعر البيع</label>
+                      <input
+                        id="eu-price"
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={euPrice}
+                        onChange={(e) => setEuPrice(e.target.value)}
+                        placeholder="0"
+                        className="erp-input w-full h-8.5 px-2 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="eu-barcode" className="block text-[11px] mb-0.5">الباركود</label>
+                      <input
+                        id="eu-barcode"
+                        type="text"
+                        dir="ltr"
+                        value={euBarcode}
+                        onChange={(e) => setEuBarcode(e.target.value)}
+                        placeholder="اختياري"
+                        className="erp-input w-full h-8.5 px-2 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] mb-0.5">أدنى / أعلى</label>
+                      <div className="flex gap-1">
+                        <input
+                          type="number"
+                          min="0"
+                          value={euMinPrice}
+                          onChange={(e) => setEuMinPrice(e.target.value)}
+                          placeholder="أدنى"
+                          className="erp-input w-1/2 h-8.5 px-1 text-[11px] font-mono"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          value={euMaxPrice}
+                          onChange={(e) => setEuMaxPrice(e.target.value)}
+                          placeholder="أعلى"
+                          className="erp-input w-1/2 h-8.5 px-1 text-[11px] font-mono"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleAddExtraUnit}
+                      className="erp-btn h-8.5 px-2 font-bold text-[#1b59a3] cursor-pointer"
+                    >
+                      + إضافة
+                    </button>
+                  </div>
+                </div>
+                {extraUnits.length > 0 ? (
+                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-900">
+                    <table className="w-full text-[11.5px]">
+                      <thead>
+                        <tr>
+                          <th className="py-1.5 px-2 text-right">الوحدة</th>
+                          <th className="py-1.5 px-2 text-center">الباركود</th>
+                          <th className="py-1.5 px-2 text-center">العبوة</th>
+                          <th className="py-1.5 px-2 text-left">سعر البيع</th>
+                          <th className="py-1.5 px-2 text-center w-10">حذف</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {extraUnits.map((eu) => (
+                          <tr key={eu.id}>
+                            <td className="py-1.5 px-2 font-semibold">{eu.unitName}</td>
+                            <td className="py-1.5 px-2 text-center font-mono">{eu.barcode || '—'}</td>
+                            <td className="py-1.5 px-2 text-center font-mono">{eu.packFactor}</td>
+                            <td className="py-1.5 px-2 text-left font-mono font-bold">
+                              {formatMoney(eu.sellPrice, symbol)}
+                            </td>
+                            <td className="py-1.5 px-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => setExtraUnits((prev) => prev.filter((x) => x.id !== eu.id))}
+                                className="text-red-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 mx-auto" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="text-center text-[11.5px] text-slate-500 py-4 border border-dashed border-slate-200 dark:border-slate-700 rounded-md">
+                    لا توجد وحدات إضافية مضافة بعد.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Sticky Footer */}
+            <div className="flex items-center justify-end gap-2 px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 shrink-0">
               <button
                 type="button"
                 onClick={() => setItemModalOpen(false)}
-                className="h-10 px-4 text-xs border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
+                className="erp-btn h-9 px-4 text-xs font-bold cursor-pointer"
               >
                 إلغاء
               </button>
               <button
                 type="submit"
-                className="h-10 px-5 text-xs font-semibold bg-brand-600 hover:bg-brand-700 text-white rounded-lg cursor-pointer"
+                className="erp-btn-save h-9 px-5 text-xs font-bold cursor-pointer"
               >
                 حفظ الصنف
               </button>

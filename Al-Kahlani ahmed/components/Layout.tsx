@@ -50,6 +50,7 @@ import {
   Wallet,
   Warehouse,
   X,
+  Zap,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { NavSection, TickerAnnouncement } from '../types/accounting';
@@ -67,6 +68,7 @@ import { getAndroidBridge, getLastExternalBackupIso, runDatabaseHealthCheck } fr
 import { getUserAccessibleBranchIds, hasBranchPermission } from '../utils/rbacNumbering';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { VisualUserManualModal } from './VisualUserManualModal';
+import { QuickMenuModal } from './ui/QuickMenuModal';
 
 interface NavGroup {
   title: string;
@@ -81,49 +83,74 @@ interface NavGroup {
 const NAV_GROUPS: NavGroup[] = [
   {
     title: 'الرئيسية',
-    items: [{ id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard }],
+    items: [{ id: 'dashboard', label: 'الرئيسية', icon: LayoutDashboard }],
   },
   {
-    title: 'العمليات اليومية',
+    title: 'المبيعات والفواتير',
     items: [
       { id: 'sales', label: 'فواتير المبيعات', icon: Receipt },
-      { id: 'purchases', label: 'فواتير المشتريات', icon: FilePlus },
       { id: 'quotes', label: 'عروض الأسعار', icon: FileText },
       { id: 'sales_return', label: 'مردود المبيعات', icon: RotateCcw },
-      { id: 'purchases_return', label: 'مردود المشتريات', icon: FileMinus },
-      { id: 'vouchers', label: 'السندات المالية', icon: Wallet },
-      { id: 'transfers', label: 'التحويل بين الفروع', icon: ArrowLeftRight },
     ],
   },
   {
-    title: 'البيانات والمخزون',
+    title: 'المشتريات والموردون',
+    items: [
+      { id: 'purchases', label: 'فواتير المشتريات', icon: FilePlus },
+      { id: 'purchases_return', label: 'مردود المشتريات', icon: FileMinus },
+    ],
+  },
+  {
+    title: 'العملاء والمناطق',
+    items: [
+      { id: 'parties', label: 'العملاء والموردون', icon: Users },
+      { id: 'regions', label: 'المناطق والخطوط', icon: Map },
+      { id: 'customer_map', label: 'خريطة العملاء', icon: MapPin },
+    ],
+  },
+  {
+    title: 'المخازن والأصناف',
     items: [
       { id: 'warehouses', label: 'المخازن والجرد', icon: Warehouse },
-      { id: 'inventory', label: 'الأصناف والباركود', icon: Package },
-      { id: 'parties', label: 'العملاء والموردون', icon: Users },
-      { id: 'regions', label: 'المناطق وتقاريرها', icon: Map },
-      { id: 'customer_map', label: 'خريطة العملاء والمزارع', icon: MapPin },
-      { id: 'accounting', label: 'المالية وشجرة الحسابات', icon: BookOpen },
+      { id: 'inventory', label: 'الأصناف والوحدات', icon: Package },
     ],
   },
   {
-    title: 'الوحدات المتقدمة',
+    title: 'الصناديق والسندات والمصاريف',
     items: [
+      { id: 'vouchers', label: 'السندات والمصاريف', icon: Wallet },
+      { id: 'accounting', label: 'الصناديق والمالية', icon: BookOpen },
       { id: 'finance_hub', label: 'الحوالات والعملات والضريبة', icon: Banknote },
-      { id: 'operations_hub', label: 'الموظفون والدوام والرواتب', icon: ClipboardList },
-      { id: 'workspace_hub', label: 'التذكيرات والشبكة التجارية', icon: NotebookPen },
     ],
   },
   {
-    title: 'الرقابة والإدارة',
+    title: 'التحويلات والفروع',
     items: [
-      { id: 'alerts_center', label: 'مركز التنبيهات والتحصيل', icon: BellRing },
-      { id: 'reports', label: 'التقارير والسجلات اليومية', icon: BarChart3 },
-      { id: 'audit_log', label: 'سجل الرقابة والتحقق', icon: ShieldAlert },
+      { id: 'transfers', label: 'التحويل بين الفروع', icon: ArrowLeftRight },
       { id: 'admin', label: 'الفروع والمستخدمون', icon: Building2, adminOnly: true },
-      { id: 'subscriptions', label: 'الباقات والاشتراك', icon: Crown, adminOnly: true },
-      { id: 'sync_merge', label: 'المزامنة السحابية والنسخ الاحتياطي', icon: GitMerge },
-      { id: 'settings', label: 'الإعدادات والرسائل', icon: Settings },
+    ],
+  },
+  {
+    title: 'الموظفون والحضور',
+    items: [
+      { id: 'operations_hub', label: 'الموظفون والدوام والرواتب', icon: ClipboardList },
+    ],
+  },
+  {
+    title: 'الرقابة والتقارير',
+    items: [
+      { id: 'alerts_center', label: 'التنبيهات والتحصيل', icon: BellRing },
+      { id: 'audit_log', label: 'الرقابة والتدقيق', icon: ShieldAlert },
+      { id: 'reports', label: 'التقارير والكشوفات', icon: BarChart3 },
+    ],
+  },
+  {
+    title: 'الإعدادات والنظام',
+    items: [
+      { id: 'settings', label: 'الإعدادات', icon: Settings },
+      { id: 'sync_merge', label: 'المزامنة والنسخ', icon: GitMerge },
+      { id: 'subscriptions', label: 'الاشتراك والباقة', icon: Crown, adminOnly: true },
+      { id: 'workspace_hub', label: 'التذكيرات والشبكة', icon: NotebookPen },
     ],
   },
 ];
@@ -185,6 +212,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
     dismissToast,
   } = useStore();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [drawerSearch, setDrawerSearch] = useState('');
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false);
+  const quickMenuAutoShownRef = React.useRef(false);
+  const headerRef = React.useRef<HTMLElement | null>(null);
   const [tickerIdx, setTickerIdx] = useState(0);
   const [dismissedTickerIds, setDismissedTickerIds] = useState<string[]>([]);
   const [copiedPromoCode, setCopiedPromoCode] = useState<string | null>(null);
@@ -196,6 +227,47 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
   );
+  const [alertsAckSig, setAlertsAckSig] = useState<string>(() => {
+    try {
+      return localStorage.getItem(`alkahlani_alerts_ack_${currentUser?.id || 'anon'}`) || '';
+    } catch {
+      return '';
+    }
+  });
+
+  // Respect user setting: optionally open Quick Menu once on launch
+  useEffect(() => {
+    if (
+      currentUser &&
+      state.settings.showQuickMenuOnHome &&
+      !quickMenuAutoShownRef.current
+    ) {
+      quickMenuAutoShownRef.current = true;
+      setQuickMenuOpen(true);
+    }
+  }, [currentUser, state.settings.showQuickMenuOnHome]);
+
+  // Keep --erp-header-h synced with the sticky header height so child sticky bars align flush beneath it
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    let lastH = -1;
+    const syncHeight = () => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (h !== lastH) {
+        lastH = h;
+        document.documentElement.style.setProperty('--erp-header-h', `${h}px`);
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncHeight);
+    return () => window.removeEventListener('resize', syncHeight);
+  }, []);
 
   // Global keyboard shortcut: Ctrl+K or F7 opens instant smart search
   useEffect(() => {
@@ -226,6 +298,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
   }, [activeNav]);
 
   const handleGoBack = (): boolean => {
+    if (quickMenuOpen) {
+      setQuickMenuOpen(false);
+      return true;
+    }
     if (manualOpen) {
       setManualOpen(false);
       return true;
@@ -471,6 +547,22 @@ export function Layout({ children }: { children: React.ReactNode }) {
     (currentUser.role === 'admin'
       ? pendingLateModAlerts.length + pendingStocktakeAlerts.length + recentFailedLogins.length
       : 0);
+
+  const alertsSignature = `${totalAlerts}:${unreadAppNotifications.length}:${cashboxAlerts.length}:${alerts.overdueCustomers.length}:${alerts.lowStockItems.length}:${alerts.pendingTransfersCount}:${pendingBranchApprovalsCount}`;
+  const acknowledgeAlertsBadge = () => {
+    setAlertsAckSig(alertsSignature);
+    try {
+      localStorage.setItem(`alkahlani_alerts_ack_${currentUser.id}`, alertsSignature);
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+  useEffect(() => {
+    const onRead = () => acknowledgeAlertsBadge();
+    window.addEventListener('alkahlani:alerts-read', onRead);
+    return () => window.removeEventListener('alkahlani:alerts-read', onRead);
+  });
+  const badgeAlertsCount = alertsAckSig === alertsSignature ? 0 : totalAlerts;
   const inTransitEntriesCount = state.warehouseEntries.filter(
     (e) =>
       e.status === 'in_transit' &&
@@ -527,46 +619,85 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800">
-      {/* Brand with Custom Logo */}
-      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <img
-            src={logoSrc}
-            alt="شعار الكحلاني"
-            className="w-9 h-9 rounded-lg object-contain bg-white border border-slate-200 dark:border-slate-700 p-0.5 shrink-0"
-          />
-          <div className="min-w-0 leading-tight">
-            <span className="block font-display font-bold text-sm text-slate-900 dark:text-slate-100 truncate whitespace-nowrap">
-              الكحلاني الزراعي
-            </span>
-            <span
-              dir="ltr"
-              className="block text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate text-right"
-            >
-              {state.settings.companyNameEn || 'Al-Kahlani ERP'}
-            </span>
+      {/* Brand Header (Navy clean mobile drawer header + inline menu search) */}
+      <div className="bg-[#0f3b6f] dark:bg-[#0c2747] text-white shrink-0">
+        <div className="h-14 px-3.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {state.settings.showLogoOnScreen ? (
+              <img
+                src={logoSrc}
+                alt="شعار المنشأة"
+                className="w-8 h-8 rounded-lg object-contain bg-white border border-white/25 p-0.5 shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-lg bg-white/15 border border-white/25 text-white font-display font-extrabold text-sm flex items-center justify-center shrink-0">
+                {(state.settings.companyName || 'ك').trim().slice(0, 1)}
+              </div>
+            )}
+            <div className="min-w-0 leading-tight">
+              <span className="block font-display font-bold text-sm text-white truncate whitespace-nowrap">
+                {state.settings.companyName || 'الكحلاني للمحاسبة'}
+              </span>
+              <span
+                dir="ltr"
+                className="block text-[10px] font-mono text-blue-100/75 truncate text-right"
+              >
+                {currentUser.fullName} · {userBranch?.city || userBranch?.name}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label="إغلاق القائمة"
+            onClick={() => setMobileMenuOpen(false)}
+            className="lg:hidden p-1.5 text-white/85 hover:text-white hover:bg-white/15 rounded-lg cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Live Drawer Search Input */}
+        <div className="px-3 pb-2.5">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              data-testid="drawer-menu-search-input"
+              value={drawerSearch}
+              onChange={(e) => setDrawerSearch(e.target.value)}
+              placeholder="بحث في عناصر القائمة..."
+              className="w-full h-8 pr-8 pl-7 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 text-xs font-medium border border-white/30 focus:outline-none focus:ring-2 focus:ring-amber-300/70"
+            />
+            {drawerSearch && (
+              <button
+                type="button"
+                aria-label="مسح البحث"
+                onClick={() => setDrawerSearch('')}
+                className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
-        <button
-          type="button"
-          aria-label="إغلاق القائمة"
-          onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded"
-        >
-          <X className="w-5 h-5" />
-        </button>
       </div>
 
       {/* Navigation */}
-      <nav aria-label="القائمة الرئيسية" className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+      <nav aria-label="القائمة الرئيسية" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
         {NAV_GROUPS.map((group) => {
-          const visibleItems = group.items.filter(
-            (item) => !item.adminOnly || currentUser.role === 'admin'
-          );
+          const dq = drawerSearch.trim().toLowerCase();
+          const visibleItems = group.items.filter((item) => {
+            if (item.adminOnly && currentUser.role !== 'admin') return false;
+            if (!dq) return true;
+            return (
+              item.label.toLowerCase().includes(dq) ||
+              group.title.toLowerCase().includes(dq)
+            );
+          });
           if (visibleItems.length === 0) return null;
           return (
             <div key={group.title}>
-              <div className="px-3 mb-1.5 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+              <div className="px-2.5 mb-1 text-[10.5px] font-bold text-[#1b59a3] dark:text-sky-400">
                 {group.title}
               </div>
               <ul className="space-y-0.5">
@@ -697,25 +828,29 @@ export function Layout({ children }: { children: React.ReactNode }) {
   };
 
   const currentRibbonGroup =
-    NAV_GROUPS.find((g) => g.title === activeRibbonGroup) ?? NAV_GROUPS[1];
+    NAV_GROUPS.find((g) => g.title === activeRibbonGroup) ?? NAV_GROUPS[0];
+  const allNavItems = NAV_GROUPS.flatMap((g) => g.items);
+  const homeShortcutIds: NavSection[] = [
+    'dashboard',
+    'sales',
+    'purchases',
+    'vouchers',
+    'parties',
+    'warehouses',
+    'inventory',
+    'reports',
+  ];
   const ribbonItems =
     currentRibbonGroup.title === 'الرئيسية'
-      ? [
-          ...NAV_GROUPS[0].items,
-          NAV_GROUPS[1].items[0],
-          NAV_GROUPS[1].items[1],
-          NAV_GROUPS[1].items[4],
-          NAV_GROUPS[2].items[0],
-          NAV_GROUPS[2].items[1],
-          NAV_GROUPS[2].items[4],
-          NAV_GROUPS[4].items[0],
-        ]
+      ? homeShortcutIds
+          .map((id) => allNavItems.find((it) => it.id === id))
+          .filter((it): it is NonNullable<typeof it> => Boolean(it))
       : currentRibbonGroup.items.filter((it) => !it.adminOnly || currentUser.role === 'admin');
 
   return (
     <div
       data-testid="erp-desktop-shell"
-      className="erp-desktop-shell min-h-screen w-full max-w-full overflow-x-hidden flex flex-col"
+      className="erp-desktop-shell min-h-screen w-full max-w-full overflow-x-clip flex flex-col"
     >
       {/* Mobile Sidebar Drawer (for phones / Android APK) */}
       {mobileMenuOpen && (
@@ -730,19 +865,116 @@ export function Layout({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* DESKTOP OFFICE RIBBON HEADER (Classic Arabic ERP Style) */}
-      <header className="sticky top-0 z-30 no-print select-none">
-        {/* Row 1: Classic Window Title Bar */}
-        <div className="erp-titlebar h-9 px-2.5 lg:px-3.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
+      {/* DESKTOP OFFICE RIBBON HEADER + COMPACT NAVY MOBILE HEADER */}
+      <header ref={headerRef} className="sticky top-0 z-30 no-print select-none">
+        {/* Mobile Navy Top Bar (< lg) */}
+        <div className="lg:hidden bg-[#0f3b6f] dark:bg-[#0c2747] text-white h-12 px-2 flex items-center justify-between gap-1.5 shadow-sm">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {activeNav !== 'dashboard' ? (
+              <button
+                type="button"
+                aria-label="رجوع"
+                onClick={() => handleGoBack()}
+                className="w-9 h-9 rounded-lg hover:bg-white/15 inline-flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <ArrowRight className="w-5 h-5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-label="فتح القائمة"
+                onClick={() => setMobileMenuOpen(true)}
+                className="w-9 h-9 rounded-lg hover:bg-white/15 inline-flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+            )}
+            <span className="text-[13.5px] font-display font-bold truncate">
+              {activeNav === 'dashboard'
+                ? state.settings.companyName || 'الكحلاني للمحاسبة'
+                : NAV_TITLES[activeNav]}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              aria-label="فتح القائمة"
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden erp-btn h-7 px-1.5 cursor-pointer inline-flex items-center justify-center"
+              data-testid="mobile-quick-menu-btn"
+              onClick={() => setQuickMenuOpen(true)}
+              aria-label="القائمة السريعة"
+              className="h-8 px-2 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 text-amber-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
             >
-              <Menu className="w-4 h-4" />
+              <Zap className="w-3.5 h-3.5 text-amber-300" />
+              <span>سريعة</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="بحث"
+              className="w-8 h-8 rounded-lg hover:bg-white/15 inline-flex items-center justify-center cursor-pointer"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              data-testid="mobile-alerts-bell-btn"
+              onClick={() => {
+                acknowledgeAlertsBadge();
+                setAlertsModalOpen(true);
+              }}
+              aria-label={`التنبيهات (${badgeAlertsCount})`}
+              className="relative w-8 h-8 rounded-lg hover:bg-white/15 inline-flex items-center justify-center cursor-pointer"
+            >
+              <Bell className={`w-4 h-4 ${hasCriticalAlerts && badgeAlertsCount > 0 ? 'text-amber-300 animate-pulse' : ''}`} />
+              {badgeAlertsCount > 0 && (
+                <span
+                  data-testid="mobile-alerts-badge"
+                  className="absolute -top-0.5 -left-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white font-mono text-[9.5px] font-extrabold flex items-center justify-center leading-none"
+                >
+                  {badgeAlertsCount > 99 ? '99+' : badgeAlertsCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Branch Context Bar (only when user can switch branches) */}
+        {(canSeeAllBranches || getUserAccessibleBranchIds(currentUser, state.branches).length > 1) && (
+          <div className="lg:hidden bg-[#e9eff6] dark:bg-slate-900 border-b border-[#c5d6ea] dark:border-slate-800 px-2.5 py-1 flex items-center justify-between gap-2">
+            <span className="text-[10.5px] font-bold text-[#1b4b82] dark:text-sky-300 shrink-0">الفرع:</span>
+            <select
+              aria-label="اختيار الفرع المعروض"
+              value={
+                canSeeAllBranches
+                  ? activeBranchId
+                  : activeBranchId === 'all'
+                    ? currentUser.branchId
+                    : activeBranchId
+              }
+              onChange={(e) => setActiveBranchId(e.target.value)}
+              className="erp-input h-7 flex-1 max-w-[260px] px-2 text-[11px] font-bold cursor-pointer bg-white dark:bg-slate-800"
+            >
+              {canSeeAllBranches && (
+                <option value="all">جميع الفروع — عرض مجمّع ({state.branches.length})</option>
+              )}
+              {state.branches
+                .filter(
+                  (b) =>
+                    canSeeAllBranches ||
+                    getUserAccessibleBranchIds(currentUser, state.branches).includes(b.id)
+                )
+                .map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+            </select>
+          </div>
+        )}
+
+        {/* Row 1: Classic Window Title Bar (Desktop) */}
+        <div className="hidden lg:flex erp-titlebar h-9 px-3.5 items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
             {activeNav !== 'dashboard' && (
               <>
                 <button
@@ -760,24 +992,30 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   onClick={() => setActiveNav('dashboard')}
                   aria-label="الرئيسية"
                   title="العودة للرئيسية"
-                  className="hidden sm:inline-flex erp-btn h-7 px-1.5 cursor-pointer items-center justify-center shrink-0"
+                  className="inline-flex erp-btn h-7 px-1.5 cursor-pointer items-center justify-center shrink-0"
                 >
                   <Home className="w-3.5 h-3.5 text-[#1b59a3] dark:text-sky-400" />
                 </button>
               </>
             )}
-            <img
-              src={logoSrc}
-              alt="شعار الكحلاني"
-              className="w-5 h-5 rounded-[2px] object-contain bg-white border border-[#7d9ec4] shrink-0"
-            />
+            {state.settings.showLogoOnScreen ? (
+              <img
+                src={logoSrc}
+                alt="شعار الكحلاني"
+                className="w-5 h-5 rounded-[2px] object-contain bg-white border border-[#7d9ec4] shrink-0"
+              />
+            ) : (
+              <span className="w-5 h-5 rounded-[3px] bg-[#0f3b6f] text-white text-[10px] font-display font-extrabold inline-flex items-center justify-center shrink-0">
+                {(state.settings.companyName || 'ك').trim().slice(0, 1)}
+              </span>
+            )}
             <span className="text-xs font-display font-extrabold text-[#0c2747] dark:text-slate-100 truncate">
               {activeNav === 'dashboard'
                 ? state.settings.companyName || 'نظام الكحلاني الزراعي للمحاسبة'
                 : NAV_TITLES[activeNav]}
             </span>
             {activeNav !== 'dashboard' && (
-              <span className="hidden lg:inline text-[11px] text-[#2c527f] dark:text-slate-400 truncate">
+              <span className="text-[11px] text-[#2c527f] dark:text-slate-400 truncate">
                 — {state.settings.companyName || 'الكحلاني للمحاسبة'}
               </span>
             )}
@@ -831,6 +1069,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              data-testid="desktop-quick-menu-btn"
+              onClick={() => setQuickMenuOpen(true)}
+              aria-label="القائمة السريعة"
+              title="القائمة السريعة للعمليات والدليل المحاسبي"
+              className="erp-btn h-6 px-2 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer border-amber-500/70 bg-amber-50/70 dark:bg-amber-950/40"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              <span>القائمة السريعة</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSearchOpen(true)}
               aria-label="بحث شامل (F7)"
               title="بحث شامل في العملاء والأصناف والفواتير والشاشات (F7 أو Ctrl+K)"
@@ -872,23 +1122,30 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
             <button
               type="button"
-              onClick={() => setAlertsModalOpen(true)}
-              aria-label={`التنبيهات (${totalAlerts})`}
+              data-testid="desktop-alerts-bell-btn"
+              onClick={() => {
+                acknowledgeAlertsBadge();
+                setAlertsModalOpen(true);
+              }}
+              aria-label={`التنبيهات (${badgeAlertsCount})`}
               className={`erp-btn h-6 px-2 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer ${
-                hasCriticalAlerts ? 'border-red-500 bg-red-50 dark:bg-red-950/50' : ''
+                hasCriticalAlerts && badgeAlertsCount > 0 ? 'border-red-500 bg-red-50 dark:bg-red-950/50' : ''
               }`}
             >
               <Bell
                 className={`w-3.5 h-3.5 ${
-                  hasCriticalAlerts
+                  hasCriticalAlerts && badgeAlertsCount > 0
                     ? 'text-red-600 animate-pulse'
                     : 'text-[#1b59a3] dark:text-sky-400'
                 }`}
               />
               <span className="hidden sm:inline">التنبيهات</span>
-              {totalAlerts > 0 && (
-                <span className="px-1 rounded-[2px] bg-red-600 text-white font-mono text-[10px] font-extrabold leading-tight">
-                  {totalAlerts}
+              {badgeAlertsCount > 0 && (
+                <span
+                  data-testid="desktop-alerts-badge"
+                  className="px-1 rounded-[2px] bg-red-600 text-white font-mono text-[10px] font-extrabold leading-tight"
+                >
+                  {badgeAlertsCount}
                 </span>
               )}
             </button>
@@ -1035,13 +1292,19 @@ export function Layout({ children }: { children: React.ReactNode }) {
             })}
           </div>
 
-          {/* Classic Corner Brand Plaque (like i-Sales ribbon logo) */}
+          {/* Classic Corner Brand Plaque (Logo hidden during daily work unless showLogoOnScreen enabled) */}
           <div className="hidden xl:flex items-center gap-2 pr-3 border-r border-[#9bb7d8] dark:border-slate-700 shrink-0">
-            <img
-              src={logoSrc}
-              alt="الكحلاني"
-              className="w-10 h-10 rounded-[3px] object-contain bg-white border border-[#8aaad1] p-0.5"
-            />
+            {state.settings.showLogoOnScreen ? (
+              <img
+                src={logoSrc}
+                alt="الكحلاني"
+                className="w-9 h-9 rounded-[3px] object-contain bg-white border border-[#8aaad1] p-0.5"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-[4px] bg-[#0f3b6f] text-white font-display font-extrabold text-sm flex items-center justify-center shrink-0">
+                {(state.settings.companyName || 'ك').trim().slice(0, 1)}
+              </div>
+            )}
             <div className="leading-tight text-left">
               <div className="text-xs font-display font-extrabold text-[#11396b] dark:text-sky-300">
                 الكحلاني ERP
@@ -1437,7 +1700,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         )}
 
         {/* Full-Width Dense Desktop ERP Viewport */}
-        <main className="flex-1 p-2 lg:p-3 pb-16 lg:pb-3 w-full max-w-full overflow-x-hidden">{children}</main>
+        <main className="flex-1 p-2 lg:p-3 pb-16 lg:pb-3 w-full max-w-full overflow-x-clip">{children}</main>
 
         {/* Mobile Quick-Jump Bottom Navigation Bar (Phones / Android APK) */}
         <nav
@@ -1531,6 +1794,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="alerts-modal-mark-all-read-btn"
+                  onClick={() => {
+                    markAllNotificationsRead();
+                    acknowledgeAlertsBadge();
+                  }}
+                  className="inline-flex items-center gap-1 h-8 px-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <CheckCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  <span className="hidden sm:inline">تحديد الكل كمقروء</span>
+                </button>
                 <button
                   type="button"
                   onClick={sendOwnerWhatsAppSummary}
@@ -1726,6 +2001,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
                           تاريخ الانتهاء: <span className="font-mono">{expiringSubInfo.sub.endDate}</span> — يرجى التواصل مع مزود الخدمة لتجديد الاشتراك.
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAlertsModalOpen(false);
+                          jumpToRecord({ nav: 'subscriptions' });
+                        }}
+                        className="erp-btn px-2.5 py-1.5 font-bold shrink-0 cursor-pointer"
+                      >
+                        الاشتراك
+                      </button>
                     </div>
                   )}
                   {(alerts.pendingTransfersCount > 0 || pendingBranchApprovalsCount > 0) && (
@@ -2255,6 +2540,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
       <GlobalSearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
       <VisualUserManualModal open={manualOpen} onClose={() => setManualOpen(false)} />
+      <QuickMenuModal open={quickMenuOpen} onClose={() => setQuickMenuOpen(false)} />
     </div>
   );
 }

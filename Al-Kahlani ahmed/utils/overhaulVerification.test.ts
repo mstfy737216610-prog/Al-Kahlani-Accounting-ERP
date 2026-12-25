@@ -315,7 +315,7 @@ test('Employee daily allowance is earned ONLY on present days, zero on absent da
   assert.equal(summary.earnedDailyAllowance, 3000);
   // 60 late minutes -> 1 hr * 500 = 500 YER
   assert.equal(summary.delayPenaltyAmount, 500);
-  // Withdrawn 75,000 > (60,000 + 5,000 + 3,000 = 68,000) -> exceedsPayableCap = true
+  // Withdrawn 75,000 > (60,000 + 5,000 = 65,000; daily expense is separate from salary) -> exceedsPayableCap = true
   assert.equal(summary.exceedsPayableCap, true);
 
   const customPenaltySummary = computeMonthlyAttendanceSummary({

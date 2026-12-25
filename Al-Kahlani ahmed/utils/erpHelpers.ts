@@ -424,7 +424,9 @@ export function getDefaultMessagingSettings(): MessagingSettings {
     mode: 'manual',
     defaultChannel: 'whatsapp',
     sendOnSaleInvoice: true,
+    sendOnCreditInvoice: true,
     sendOnReceiptVoucher: true,
+    sendOnPaymentVoucher: false,
     invoiceTemplate:
       'مرحباً {customer}، تم إصدار فاتورة رقم {docNo} بمبلغ {amount} لدى {company}. رصيدكم الحالي: {balance}.',
     receiptTemplate:
@@ -1042,6 +1044,7 @@ export function buildPaymentReceiptMessage(params: {
   symbol: string;
   blocks?: MessagingBlocksConfig;
   customTemplate?: string;
+  useCustomTemplate?: boolean;
 }): string {
   const {
     customerName,
@@ -1057,6 +1060,7 @@ export function buildPaymentReceiptMessage(params: {
     symbol,
     blocks,
     customTemplate,
+    useCustomTemplate,
   } = params;
   const sender = branchName ? `${companyName} — ${branchName}` : companyName;
   const formatBal = (val: number) =>
@@ -1065,12 +1069,16 @@ export function buildPaymentReceiptMessage(params: {
       : val < 0
         ? `${formatMoney(Math.abs(val), symbol)} (لكم)`
         : `0 ${symbol} (تم السداد بالكامل)`;
+  const computedPrev =
+    typeof previousBalance === 'number'
+      ? previousBalance
+      : roundMoney(remainingBalance + amount);
 
-  if (blocks || !customTemplate || !customTemplate.trim()) {
-    const computedPrev =
-      typeof previousBalance === 'number'
-        ? previousBalance
-        : roundMoney(remainingBalance + amount);
+  const shouldUseCustom =
+    Boolean(customTemplate && customTemplate.trim()) &&
+    (useCustomTemplate === true || !blocks);
+
+  if (!shouldUseCustom) {
     return buildVisualBlockMessage({
       blocks,
       kind: 'receipt',
@@ -1089,10 +1097,12 @@ export function buildPaymentReceiptMessage(params: {
     });
   }
 
-  return formatTemplateMessage(customTemplate, {
+  return formatTemplateMessage(customTemplate!, {
     customer: customerName,
     amount: formatMoney(amount, symbol),
+    previousBalance: formatBal(computedPrev),
     balance: formatBal(remainingBalance),
+    notes: (notes || '').trim() || 'دفعة مستلمة',
     docNo,
     date,
     company: sender,

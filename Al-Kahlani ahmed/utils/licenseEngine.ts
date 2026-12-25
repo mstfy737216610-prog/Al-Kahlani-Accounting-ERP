@@ -472,6 +472,7 @@ export function validateHardwareLicenseKey(params: {
   secret?: string;
   masterKeyHash?: string;
   lastSeenEpochDay?: number | null;
+  requireDeviceMatch?: boolean;
 }): LicenseValidationResult {
   const raw = (params.key || '').trim();
   if (!raw) {
@@ -600,10 +601,36 @@ export function validateHardwareLicenseKey(params: {
     };
   }
 
-  // ز) استخراج تاريخ الإصدار بدون حظر الجهاز (تم إلغاء قفل بصمة الجهاز الواحدة على الفروع)
+  // ز) استخراج تاريخ الإصدار والتحقق الصارم من مطابقة بصمة الجهاز لمنع نقل المفتاح لأجهزة أخرى
   const issueDay = decodeBase30(dayCode);
-  void deviceTag;
-  void nonce;
+  const requireDeviceMatch = params.requireDeviceMatch !== false;
+  if (requireDeviceMatch) {
+    const fpNorm = normalizeFingerprint(params.currentDeviceFingerprint);
+    if (fpNorm.length < 6) {
+      return {
+        valid: false,
+        isMaster: false,
+        reason: 'device_mismatch',
+        message: 'تعذّر قراءة معرّف الجهاز للتحقق من الترخيص.',
+        years: derivedYears,
+        digitCounts: counts,
+      };
+    }
+    const expectedDeviceTag = hexToSafeChars(
+      sha256Hex(`${secret}|BIND|${fpNorm}|${derivedYears}|${issueDay}|${nonce}`),
+      10
+    );
+    if (!constantTimeEqual(deviceTag, expectedDeviceTag)) {
+      return {
+        valid: false,
+        isMaster: false,
+        reason: 'device_mismatch',
+        message: 'هذا المفتاح مخصص لجهاز آخر ولا يطابق معرّف جهازك الحالي. يرجى نسخ معرّف الجهاز وإرساله للمطور.',
+        years: derivedYears,
+        digitCounts: counts,
+      };
+    }
+  }
 
   // ح) التحقق من مدة الصلاحية وتلاعب ساعة الجهاز
   const refIso = params.referenceDate || new Date().toISOString().slice(0, 10);
@@ -875,6 +902,310 @@ export function evaluateFreeTrialStatus(params: {
     trialEndIso: epochDayToIso(effectiveEndDay),
     clockTampered,
   };
+}
+
+export const SYNC_GRANT_PREFIX = 'SYN';
+export const DEFAULT_TRIAL_DAYS = 14;
+
+export interface GeneratedSyncGrantResult {
+  token: string;
+  deviceFingerprint: string;
+  issueDate: string;
+  expiresAt: string;
+  days: number;
+}
+
+export interface SyncGrantValidationResult {
+  valid: boolean;
+  reason:
+    | 'valid'
+    | 'empty'
+    | 'invalid_format'
+    | 'tampered'
+    | 'device_mismatch'
+    | 'expired'
+    | 'clock_tampered';
+  message: string;
+  issueDate?: string;
+  expiresAt?: string;
+  days?: number;
+  daysRemaining?: number;
+}
+
+export function generateCloudSyncGrantToken(params: {
+  deviceFingerprint: string;
+  days: number;
+  issueDate?: string;
+  secret?: string;
+}): GeneratedSyncGrantResult {
+  const fpNorm = normalizeFingerprint(params.deviceFingerprint);
+  if (fpNorm.length < 6) {
+    throw new Error('معرّف الجهاز غير صالح (يجب ألا يقل عن 6 رموز).');
+  }
+  const days = Math.max(1, Math.min(3650, Math.floor(Number(params.days) || 7)));
+  const secret = params.secret || DEFAULT_LICENSE_SECRET;
+  const issueDate = params.issueDate || new Date().toISOString().slice(0, 10);
+  const issueDay = isoToEpochDay(issueDate);
+  const expiresAt = epochDayToIso(issueDay + days);
+
+  const dayCode = encodeBase30(issueDay, 3);
+  const daysCode = encodeBase30(days, 3);
+  const bindTag = hexToSafeChars(
+    sha256Hex(`${secret}|SYNCBIND|${fpNorm}|${issueDay}|${days}`),
+    8
+  );
+  const checkTag = hexToSafeChars(
+    sha256Hex(`${secret}|SYNCCHK|${dayCode}|${daysCode}|${bindTag}`),
+    6
+  );
+  const raw = `${dayCode}${daysCode}${bindTag}${checkTag}`;
+  const grouped = `${SYNC_GRANT_PREFIX}-${raw.slice(0, 5)}-${raw.slice(5, 10)}-${raw.slice(10, 15)}-${raw.slice(15, 20)}`;
+
+  return {
+    token: grouped,
+    deviceFingerprint: params.deviceFingerprint.trim().toUpperCase(),
+    issueDate,
+    expiresAt,
+    days,
+  };
+}
+
+export function validateCloudSyncGrantToken(params: {
+  token: string;
+  currentDeviceFingerprint: string;
+  referenceDate?: string;
+  lastSeenEpochDay?: number | null;
+  secret?: string;
+}): SyncGrantValidationResult {
+  const rawInput = (params.token || '').trim();
+  if (!rawInput) {
+    return { valid: false, reason: 'empty', message: 'يرجى إدخال رمز تفعيل المزامنة الصادر من المطور.' };
+  }
+  const cleaned = normalizeDigitsAndSymbols(rawInput)
+    .toUpperCase()
+    .replace(/O/g, '0')
+    .replace(/I/g, '1')
+    .replace(/[^A-Z0-9]/g, '');
+  if (!cleaned.startsWith(SYNC_GRANT_PREFIX)) {
+    return {
+      valid: false,
+      reason: 'invalid_format',
+      message: `صيغة رمز المزامنة غير صالحة (يجب أن يبدأ بـ ${SYNC_GRANT_PREFIX}-).`,
+    };
+  }
+  const body = cleaned.slice(SYNC_GRANT_PREFIX.length);
+  if (body.length !== 20) {
+    return { valid: false, reason: 'invalid_format', message: 'طول رمز المزامنة غير صحيح.' };
+  }
+  for (let i = 0; i < body.length; i++) {
+    if (!SAFE_ALPHABET.includes(body[i])) {
+      return { valid: false, reason: 'invalid_format', message: 'رمز المزامنة يحتوي على رموز غير مسموح بها.' };
+    }
+  }
+
+  const secret = params.secret || DEFAULT_LICENSE_SECRET;
+  const dayCode = body.slice(0, 3);
+  const daysCode = body.slice(3, 6);
+  const bindTag = body.slice(6, 14);
+  const checkTag = body.slice(14, 20);
+
+  const expectedCheck = hexToSafeChars(
+    sha256Hex(`${secret}|SYNCCHK|${dayCode}|${daysCode}|${bindTag}`),
+    6
+  );
+  if (!constantTimeEqual(checkTag, expectedCheck)) {
+    return { valid: false, reason: 'tampered', message: 'رمز المزامنة غير صحيح أو تم التلاعب به.' };
+  }
+
+  const issueDay = decodeBase30(dayCode);
+  const days = decodeBase30(daysCode);
+  if (days < 1 || days > 3650) {
+    return { valid: false, reason: 'invalid_format', message: 'مدة تصريح المزامنة غير صالحة.' };
+  }
+
+  const fpNorm = normalizeFingerprint(params.currentDeviceFingerprint);
+  const expectedBind = hexToSafeChars(
+    sha256Hex(`${secret}|SYNCBIND|${fpNorm}|${issueDay}|${days}`),
+    8
+  );
+  if (!constantTimeEqual(bindTag, expectedBind)) {
+    return {
+      valid: false,
+      reason: 'device_mismatch',
+      message: 'رمز المزامنة مخصص لجهاز آخر ولا يطابق معرّف جهازك الحالي.',
+    };
+  }
+
+  const refIso = params.referenceDate || new Date().toISOString().slice(0, 10);
+  const todayDay = isoToEpochDay(refIso);
+  if (typeof params.lastSeenEpochDay === 'number' && todayDay + 1 < params.lastSeenEpochDay) {
+    return {
+      valid: false,
+      reason: 'clock_tampered',
+      message: 'تم اكتشاف إرجاع ساعة الجهاز للخلف — تم إيقاف المزامنة مؤقتاً.',
+    };
+  }
+
+  const expiryDay = issueDay + days;
+  const issueDate = epochDayToIso(issueDay);
+  const expiresAt = epochDayToIso(expiryDay);
+  const daysRemaining = expiryDay - todayDay;
+  if (daysRemaining < 0) {
+    return {
+      valid: false,
+      reason: 'expired',
+      message: `انتهت مدة تصريح المزامنة السحابية بتاريخ ${expiresAt}. يرجى التواصل مع المطور لتجديد المدة.`,
+      issueDate,
+      expiresAt,
+      days,
+      daysRemaining,
+    };
+  }
+
+  return {
+    valid: true,
+    reason: 'valid',
+    message: `المزامنة السحابية مفعّلة حتى ${expiresAt} (${daysRemaining} يوم متبقٍ).`,
+    issueDate,
+    expiresAt,
+    days,
+    daysRemaining,
+  };
+}
+
+export function isCloudSyncAllowedForSubscriber(params: {
+  subscriptionMode?: 'cloud_and_drive' | 'drive_only';
+  cloudSyncGrant?: { token?: string; enabled?: boolean; expiresAt?: string } | null;
+  currentDeviceFingerprint: string;
+  todayIso: string;
+  lastSeenEpochDay?: number | null;
+  isPlatformOwner?: boolean;
+  secret?: string;
+}): {
+  allowed: boolean;
+  daysRemaining?: number;
+  expiresAt?: string;
+  reason: string;
+} {
+  if (params.isPlatformOwner) {
+    return { allowed: true, reason: 'وضع مطوّر المنصة.' };
+  }
+  const grant = params.cloudSyncGrant;
+  if (grant?.enabled && grant.token) {
+    const check = validateCloudSyncGrantToken({
+      token: grant.token,
+      currentDeviceFingerprint: params.currentDeviceFingerprint,
+      referenceDate: params.todayIso,
+      lastSeenEpochDay: params.lastSeenEpochDay,
+      secret: params.secret,
+    });
+    if (check.valid) {
+      return {
+        allowed: true,
+        daysRemaining: check.daysRemaining,
+        expiresAt: check.expiresAt,
+        reason: check.message,
+      };
+    }
+    return { allowed: false, expiresAt: check.expiresAt, reason: check.message };
+  }
+  return {
+    allowed: false,
+    reason:
+      'المزامنة السحابية متوقفة افتراضياً للمشتركين الجدد. لتجربتها أو تفعيلها راسل المطور وأرسل معرّف جهازك لتحديد المدة.',
+  };
+}
+
+export function evaluateAppLockState(params: {
+  isOwnerPortal: boolean;
+  isOrgImported: boolean;
+  manualLockEnforced: boolean;
+  hasRegisteredAccount: boolean;
+  storedActivation: StoredActivationState | null;
+  currentDeviceFingerprint: string;
+  todayIso: string;
+  lastSeenEpochDay?: number | null;
+  masterKeyHash?: string;
+  trialStartIso?: string | null;
+  trialDays?: number;
+  secret?: string;
+}): {
+  locked: boolean;
+  reason: 'unlocked_owner' | 'unlocked_org' | 'unlocked_license' | 'unlocked_trial' | 'trial_expired' | 'clock_tampered' | 'license_required' | 'license_invalid';
+  message: string;
+  trialDaysLeft?: number;
+  trialEndIso?: string;
+} {
+  if (params.isOwnerPortal) {
+    return { locked: false, reason: 'unlocked_owner', message: '' };
+  }
+  if (params.isOrgImported) {
+    return { locked: false, reason: 'unlocked_org', message: '' };
+  }
+
+  if (params.storedActivation?.key) {
+    const check = validateHardwareLicenseKey({
+      key: params.storedActivation.key,
+      currentDeviceFingerprint: params.currentDeviceFingerprint,
+      referenceDate: params.todayIso,
+      lastSeenEpochDay: params.lastSeenEpochDay,
+      masterKeyHash: params.masterKeyHash,
+      secret: params.secret,
+      requireDeviceMatch: true,
+    });
+    if (check.valid) {
+      return { locked: false, reason: 'unlocked_license', message: '' };
+    }
+    return {
+      locked: true,
+      reason: 'license_invalid',
+      message: check.message,
+    };
+  }
+
+  if (params.manualLockEnforced) {
+    return {
+      locked: true,
+      reason: 'license_required',
+      message: 'النظام مقفول — يرجى نسخ معرّف الجهاز وإرساله للمطور للحصول على مفتاح التفعيل.',
+    };
+  }
+
+  if (params.hasRegisteredAccount || params.trialStartIso) {
+    const trial = evaluateFreeTrialStatus({
+      todayIso: params.todayIso,
+      trialStartIso: params.trialStartIso,
+      trialDays: params.trialDays ?? DEFAULT_TRIAL_DAYS,
+      hasActivePaidSubscription: false,
+    });
+    if (trial.clockTampered) {
+      return {
+        locked: true,
+        reason: 'clock_tampered',
+        message: 'تم اكتشاف تعديل تاريخ الجهاز للخلف — تم قفل النظام تلقائياً لحماية الفترة التجريبية.',
+        trialDaysLeft: -1,
+        trialEndIso: trial.trialEndIso,
+      };
+    }
+    if (!trial.active) {
+      return {
+        locked: true,
+        reason: 'trial_expired',
+        message: `انتهت الفترة التجريبية (${params.trialDays ?? DEFAULT_TRIAL_DAYS} يوماً) بتاريخ ${trial.trialEndIso}. أدخل مفتاح الاشتراك المرتبط بمعرّف جهازك لمتابعة العمل.`,
+        trialDaysLeft: trial.daysLeft,
+        trialEndIso: trial.trialEndIso,
+      };
+    }
+    return {
+      locked: false,
+      reason: 'unlocked_trial',
+      message: '',
+      trialDaysLeft: trial.daysLeft,
+      trialEndIso: trial.trialEndIso,
+    };
+  }
+
+  return { locked: false, reason: 'unlocked_trial', message: '' };
 }
 
 

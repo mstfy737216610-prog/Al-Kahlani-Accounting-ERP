@@ -328,5 +328,97 @@ describe('erpHelpers — Permissions, Alerts, Diffs, Regions, Accounts', () => {
     });
     assert.ok(msgWithOptionalFields.includes('أحمد الهمداني'));
     assert.ok(msgWithOptionalFields.includes('RC-2026-010'));
+
+    // When useCustomTemplate is true, customTemplate must override visual blocks
+    const customMsg = buildPaymentReceiptMessage({
+      customerName: 'سالم محمد',
+      amount: 1500,
+      previousBalance: 4000,
+      remainingBalance: 2500,
+      docNo: 'RC-99',
+      date: '2026-12-20',
+      companyName: 'متجر الأمل',
+      symbol: 'ر.ي',
+      customTemplate: 'أهلاً {customer} — وصل مبلغ {amount} المتبقي {balance} رقم {docNo}',
+      useCustomTemplate: true,
+      blocks: {
+        order: ['docNo'],
+        enabled: {
+          customerName: false,
+          docNo: true,
+          date: false,
+          amount: false,
+          previousBalance: false,
+          newBalance: false,
+          notes: false,
+          company: false,
+          phone: false,
+        },
+      },
+    });
+    assert.ok(customMsg.includes('سالم محمد'));
+    assert.ok(customMsg.includes('1,500'));
+    assert.ok(customMsg.includes('2,500'));
+    assert.ok(customMsg.includes('RC-99'));
+  });
+
+  it('pinpoints balance sheet unposted docs, unbalanced entries, and subledger diffs', async () => {
+    const { computeBalanceSheet } = await import('./journalEngine');
+    const bs = computeBalanceSheet({
+      branchId: 'all',
+      state: {
+        branches: [{ id: 'b1', code: 'B1', name: 'الفرع', isActive: true, city: '', phone: '', address: '', createdAt: '' }],
+        cashboxes: [{ id: 'cb1', branchId: 'b1', name: 'الصندوق', balance: 5000, accountId: 'acc-101' }],
+        customers: [{ id: 'c1', branchId: 'b1', code: 'C1', regionId: 'r1', groupId: 'g1', name: 'عميل', phone: '', openingBalance: 0, balance: 1000, lastPaymentDate: null, createdAt: '' }],
+        suppliers: [],
+        warehouses: [],
+        items: [],
+        accounts: [
+          { id: 'acc-101', branchId: 'b1', code: '101', name: 'الصندوق', category: 'asset', parentId: null, balance: 4000 },
+          { id: 'acc-102', branchId: 'b1', code: '102', name: 'العملاء', category: 'asset', parentId: null, balance: 1000 },
+          { id: 'acc-301', branchId: 'b1', code: '301', name: 'رأس المال', category: 'equity', parentId: null, balance: 5000 },
+        ],
+        invoices: [],
+        vouchers: [
+          {
+            id: 'v1',
+            branchId: 'b1',
+            voucherNumber: 'V-1',
+            type: 'receipt_customer',
+            date: '2026-12-20',
+            cashboxId: 'cb1',
+            accountId: 'acc-102',
+            amount: 500,
+            createdByUserId: 'u1',
+            createdByName: 'admin',
+            createdAt: '2026-12-20T10:00:00Z',
+          },
+        ],
+        journalEntries: [
+          {
+            id: 'je1',
+            branchId: 'b1',
+            entryNumber: 'JE-1',
+            date: '2026-12-20',
+            referenceType: 'manual',
+            description: 'قيد غير متوازن',
+            lines: [],
+            totalDebit: 1000,
+            totalCredit: 800,
+            isBalanced: false,
+            createdByUserId: 'u1',
+            createdByName: 'admin',
+            createdAt: '2026-12-20T10:00:00Z',
+          },
+        ],
+      } as never,
+    });
+    assert.equal(bs.isBalanced, false);
+    assert.equal(bs.unpostedDocsCount, 1);
+    assert.equal(bs.unbalancedEntriesCount, 1);
+    assert.ok(bs.diagnostics.some((d) => d.id === 'unposted_docs'));
+    assert.ok(bs.diagnostics.some((d) => d.id === 'unbalanced_entries'));
+    assert.ok(bs.diagnostics.some((d) => d.id === 'cashbox_gl_diff'));
   });
 });
+

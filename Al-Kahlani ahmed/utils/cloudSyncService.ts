@@ -869,6 +869,9 @@ export function registerOwnerAccountInState(params: {
       ...params.state.settings,
       ownerUserId,
       hasRegisteredAccount: true,
+      databaseSetupCompleted: false,
+      trialStartIso: nowIso.slice(0, 10),
+      subscriptionMode: 'drive_only',
       companyName: storeTitle,
       companyEmail: email,
       phone: fullE164,
@@ -891,7 +894,7 @@ export function registerOwnerAccountInState(params: {
         supabaseUrl: params.state.settings.syncConfig?.supabaseUrl || DEFAULT_SUPABASE_URL,
         supabaseAnonKey:
           params.state.settings.syncConfig?.supabaseAnonKey || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
-        autoSyncEnabled: params.state.settings.syncConfig?.autoSyncEnabled ?? true,
+        autoSyncEnabled: false,
       },
     },
   };

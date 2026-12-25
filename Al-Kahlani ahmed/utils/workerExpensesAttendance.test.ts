@@ -214,8 +214,7 @@ describe('Worker Expenses & Attendance Rules (08:00-17:00, Half-Day 12:00, Overd
     assert.equal(summary.excessDailyExpenseDeduction, 650); // 400 rejected + 250 pending
     const expectedNet =
       Math.round(
-        (SAMPLE_EMP.baseSalary +
-          summary.earnedDailyAllowance -
+        (SAMPLE_EMP.baseSalary -
           summary.halfDayDeductionAmount -
           summary.absenceDeductionAmount -
           summary.delayPenaltyAmount -

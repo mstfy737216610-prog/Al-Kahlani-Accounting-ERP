@@ -330,3 +330,64 @@ export function formatMixedUnitBreakdown(
     .map(([unit, total]) => `${formatQty4(total)} ${unit}`)
     .join(' + ') + (byUnit.size > 3 ? ` (+${byUnit.size - 3})` : '');
 }
+
+/**
+ * Resolves the packFactor of a unit relative to the item's base unit.
+ * Returns 1 for the base unit or unknown units.
+ */
+export function resolveUnitPackFactor(
+  item: Pick<InventoryItem, 'unit' | 'extraUnits'>,
+  unitName?: string
+): number {
+  const clean = (unitName || '').trim().toLowerCase();
+  if (!clean || clean === (item.unit || '').trim().toLowerCase()) return 1;
+  const match = (item.extraUnits || []).find(
+    (u) => (u.unitName || '').trim().toLowerCase() === clean
+  );
+  const f = Number(match?.packFactor);
+  return Number.isFinite(f) && f > 0 ? f : 1;
+}
+
+/**
+ * Canonical unit price derivation from base unit:
+ * Example: base unit = باكت (500), carton (packFactor = 20) => carton price = 10,000.
+ * If an explicit override price is configured on the extra unit (>0), it is honored
+ * unless ignoreOverride is true.
+ */
+export function computeUnitPriceFromBase(
+  item: Pick<InventoryItem, 'unit' | 'sellPrice' | 'costPrice' | 'extraUnits'>,
+  unitName: string | undefined,
+  kind: 'sell' | 'cost' = 'sell',
+  ignoreOverride = false
+): number {
+  const basePrice = Number(kind === 'cost' ? item.costPrice : item.sellPrice) || 0;
+  const clean = (unitName || '').trim().toLowerCase();
+  if (!clean || clean === (item.unit || '').trim().toLowerCase()) {
+    return roundQty4(basePrice);
+  }
+  const match = (item.extraUnits || []).find(
+    (u) => (u.unitName || '').trim().toLowerCase() === clean
+  );
+  if (!match) return roundQty4(basePrice);
+  const factor = Number(match.packFactor) > 0 ? Number(match.packFactor) : 1;
+  if (!ignoreOverride && kind === 'sell' && Number(match.sellPrice) > 0) {
+    return roundQty4(Number(match.sellPrice));
+  }
+  return roundQty4(basePrice * factor);
+}
+
+/**
+ * Converts a unit price accurately between any two unit pack factors.
+ * Example: carton (factor 20) at 10,000 => packet (factor 1) = 500.
+ */
+export function convertPriceBetweenUnits(
+  price: number,
+  fromFactor: number,
+  toFactor: number
+): number {
+  const safeFrom = Number.isFinite(fromFactor) && fromFactor > 0 ? fromFactor : 1;
+  const safeTo = Number.isFinite(toFactor) && toFactor > 0 ? toFactor : 1;
+  const safePrice = Number(price) || 0;
+  return roundQty4((safePrice / safeFrom) * safeTo);
+}
+

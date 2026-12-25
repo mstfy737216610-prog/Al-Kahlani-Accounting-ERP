@@ -1426,3 +1426,23 @@ export function roleBadgeArabic(role: UserRole): string {
       return 'موظف مبتدئ';
   }
 }
+
+/**
+ * Filters warehouses visible/usable by the given user:
+ * - Admin always sees every warehouse.
+ * - Non-admin sees warehouses with empty/unset assignedUserIds OR where assignedUserIds includes user.id.
+ */
+export function filterWarehousesForUser<T extends { assignedUserIds?: string[] }>(
+  warehouses: T[],
+  user: Pick<UserAccount, 'id' | 'role'> | null | undefined
+): T[] {
+  if (!user) return [];
+  if (user.role === 'admin') return warehouses;
+  return warehouses.filter(
+    (w) =>
+      !w.assignedUserIds ||
+      w.assignedUserIds.length === 0 ||
+      w.assignedUserIds.includes(user.id)
+  );
+}
+

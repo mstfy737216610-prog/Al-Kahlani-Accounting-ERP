@@ -1,0 +1,273 @@
+================================================================================
+Al-Kahlani Accounting ERP — دليل البناء والتشفير والتوقيع في Termux وإعداد الاستضافة
+File: docs/termux-build-encrypt-and-hosting-guide.txt
+Version: 1.0.1 (versionCode: 101 | applicationId: com.alkahlani.accounting.erp)
+================================================================================
+
+تحذير أمني مهم قبل البدء:
+- لا تضع أبداً ملف الـ Keystore أو كلمات مروره أو مفتاح الاستضافة السري (service_role_key)
+  أو المفتاح الخاص لاستعادة قواعد Key Escrow داخل مجلد الكود أو داخل ملف APK أو Git.
+- احتفظ دائماً بنسخة احتياطية مشفّرة من ملف Keystore خارج الهاتف (فلاش/حاسوب أوفلاين).
+  فقدان ملف Keystore أو تغيير applicationId يعني عدم إمكانية تحديث التطبيق فوق النسخة السابقة.
+
+--------------------------------------------------------------------------------
+1) تهيئة بيئة Termux من الصفر
+--------------------------------------------------------------------------------
+ملاحظة: ثبّت Termux من موقع F-Droid الرسمي (وليس من متجر Google Play).
+
+نفّذ الأوامر التالية داخل Termux:
+
+  pkg update -y && pkg upgrade -y
+  termux-setup-storage
+  pkg install -y git curl wget unzip zip nodejs-lts openjdk-17 gradle python aapt2
+
+تحقق من الإصدارات:
+
+  node -v
+  java -version
+  gradle -v
+
+تثبيت Android SDK Command-Line Tools (API 34 + build-tools 34.0.0):
+
+  export ANDROID_HOME="$HOME/android-sdk"
+  mkdir -p "$ANDROID_HOME/cmdline-tools"
+  cd "$HOME"
+  wget -O cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+  unzip -o cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
+  mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+  rm -f cmdline-tools.zip
+
+  yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+    "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+أضف المتغيرات بشكل دائم إلى ~/.bashrc:
+
+  echo 'export ANDROID_HOME="$HOME/android-sdk"' >> ~/.bashrc
+  echo 'export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"' >> ~/.bashrc
+  source ~/.bashrc
+
+--------------------------------------------------------------------------------
+2) إنشاء ملف توقيع إطلاق واحد ثابت (Keystore) مرة واحدة فقط
+--------------------------------------------------------------------------------
+ملاحظة: إذا كان لديك Keystore سابق للتطبيق، لا تنشئ واحداً جديداً أبداً حتى لا تنكسر التحديثات!
+
+إنشاء مجلد آمن خارج مجلد المشروع لحفظ Keystore:
+
+  mkdir -p "$HOME/.alkahlani-keys"
+  chmod 700 "$HOME/.alkahlani-keys"
+
+توليد Keystore ثابت (مرة واحدة فقط في عمر المشروع):
+
+  keytool -genkeypair -v \
+    -keystore "$HOME/.alkahlani-keys/alkahlani-release.jks" \
+    -keyalg RSA -keysize 4096 -validity 10000 \
+    -alias alkahlani
+
+احفظ القيم التالية في ملف محمي خارج المشروع فقط:
+  - مسار الملف: $HOME/.alkahlani-keys/alkahlani-release.jks
+  - الـ Alias: alkahlani
+  - كلمة مرور المخزن وكلمة مرور المفتاح (في مدير كلمات مرور آمن أو دفتر أوفلاين).
+
+استخرج بصمة شهادة التوقيع SHA-256 (للتوثيق ومطابقة فحص العبث):
+
+  keytool -list -v \
+    -keystore "$HOME/.alkahlani-keys/alkahlani-release.jks" \
+    -alias alkahlani | grep "SHA256:"
+
+--------------------------------------------------------------------------------
+3) سكربت التنظيف والتحضير الآمن (يحمي Keystore وإعدادات التوقيع من الحذف نهائياً)
+--------------------------------------------------------------------------------
+احفظ هذا السكربت باسم: ~/alk-clean-prep.sh  ثم أعطه صلاحية التنفيذ: chmod +x ~/alk-clean-prep.sh
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$HOME/AlKahlaniERP"
+KEYS_DIR="$HOME/.alkahlani-keys"
+
+echo "==> التحقق من حماية مجلد المفاتيح قبل أي تنظيف..."
+if [ ! -d "$KEYS_DIR" ]; then
+  echo "تنبيه: مجلد المفاتيح غير موجود ($KEYS_DIR). تأكد من وجود Keystore قبل بناء Release."
+fi
+
+echo "==> حذف مخلفات البناء القديمة والمجلدات المؤقتة داخل المشروع فقط..."
+rm -rf "$PROJECT_DIR/dist"
+rm -rf "$PROJECT_DIR/Al-Kahlani ahmed/dist"
+rm -rf "$PROJECT_DIR/Al-Kahlani ahmed/android-apk/app/build"
+rm -rf "$PROJECT_DIR/Al-Kahlani ahmed/android-apk/.gradle"
+rm -rf "$HOME/tmp-alk-build"
+
+echo "==> التحقق من أن ملفات التوقيع لا تزال آمنة..."
+ls -la "$KEYS_DIR" 2>/dev/null || true
+
+echo "==> تم التنظيف والتحضير الآمن بنجاح دون المساس بـ Keystore أو قاعدة البيانات."
+
+--------------------------------------------------------------------------------
+4) سكربت استيراد النسخة الجديدة + البناء + التعمية بـ R8/ProGuard + التوقيع + التحقق
+--------------------------------------------------------------------------------
+احفظ هذا السكربت باسم: ~/alk-build-release.sh  ثم أعطه صلاحية التنفيذ: chmod +x ~/alk-build-release.sh
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+# --- إعدادات المسارات ---
+ZIP_FROM_DOWNLOADS="$HOME/storage/downloads/alkahlani-erp.zip"
+PROJECT_DIR="$HOME/AlKahlaniERP"
+KEYS_DIR="$HOME/.alkahlani-keys"
+KEYSTORE_FILE="$KEYS_DIR/alkahlani-release.jks"
+KEY_ALIAS="${ALK_KEY_ALIAS:-alkahlani}"
+OUT_DIR="$HOME/storage/downloads/AlKahlani_Releases"
+
+# --- التحقق من وجود ملف التوقيع الثابت ---
+if [ ! -f "$KEYSTORE_FILE" ]; then
+  echo "خطأ: ملف Keystore غير موجود عند $KEYSTORE_FILE"
+  echo "أوقفنا البناء لحماية التحديثات المستقبلية من اختلاف التوقيع."
+  exit 1
+fi
+
+# --- استيراد نسخة المشروع الجديدة من التنزيلات (عند توفرها) ---
+if [ -f "$ZIP_FROM_DOWNLOADS" ]; then
+  echo "==> تم العثور على حزمة جديدة في التنزيلات — جارٍ فك الضغط الآمن..."
+  rm -rf "$HOME/tmp-alk-build"
+  mkdir -p "$HOME/tmp-alk-build"
+  unzip -oq "$ZIP_FROM_DOWNLOADS" -d "$HOME/tmp-alk-build"
+  mkdir -p "$PROJECT_DIR"
+  cp -rf "$HOME/tmp-alk-build/"* "$PROJECT_DIR/"
+  rm -rf "$HOME/tmp-alk-build"
+fi
+
+APP_ROOT="$PROJECT_DIR/Al-Kahlani ahmed"
+ANDROID_DIR="$APP_ROOT/android-apk"
+
+if [ ! -f "$APP_ROOT/package.json" ]; then
+  echo "خطأ: لم يُعثر على package.json في $APP_ROOT"
+  exit 1
+fi
+
+# --- التحقق من عدم وجود service_role_key أو أسرار صريحة ---
+echo "==> فحص أمني سريع قبل البناء..."
+if grep -rnIE "service_role|PRIVATE KEY-----" "$APP_ROOT/components" "$APP_ROOT/utils" "$APP_ROOT/config" 2>/dev/null; then
+  echo "خطأ أمني: تم اكتشاف مؤشر سرّي داخل ملفات التطبيق! أوقفنا البناء."
+  exit 1
+fi
+
+# --- بناء واجهة الويب (بدون تضمين ملف PDF كبير داخل APK) ---
+echo "==> تثبيت الحزم وبناء واجهة الويب..."
+cd "$APP_ROOT"
+npm install --no-audit --no-fund
+BUILD_APK=1 npm run build
+
+# --- طلب كلمة مرور Keystore بشكل مخفي (دون كتابتها في السكربت أو السجل) ---
+read -r -s -p "أدخل كلمة مرور Keystore: " ALK_KEYSTORE_PASS
+echo ""
+export ALK_KEYSTORE_PATH="$KEYSTORE_FILE"
+export ALK_KEYSTORE_PASS
+export ALK_KEY_ALIAS="$KEY_ALIAS"
+export ALK_KEY_PASS="$ALK_KEYSTORE_PASS"
+
+# --- بناء APK إطلاق مشفّر ومعمّى بـ R8/ProGuard ---
+echo "==> بناء Release APK مع تفعيل R8/ProGuard وإزالة السجلات..."
+cd "$ANDROID_DIR"
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+gradle assembleRelease --no-daemon --stacktrace
+
+APK_SRC="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+if [ ! -f "$APK_SRC" ]; then
+  echo "خطأ: لم يتم إنتاج app-release.apk — راجع رسائل Gradle أعلاه."
+  exit 1
+fi
+
+# --- محاذاة والتحقق من التوقيع النهائي (v2/v3) ---
+mkdir -p "$OUT_DIR"
+STAMP=$(date +"%Y%m%d_%H%M")
+FINAL_APK="$OUT_DIR/AlKahlani-ERP-Release-$STAMP.apk"
+cp -f "$APK_SRC" "$FINAL_APK"
+
+APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+echo "==> التحقق من سلامة وتوقيع APK الناتج..."
+"$APKSIGNER" verify --verbose --print-certs "$FINAL_APK"
+
+# مسح متغيرات كلمة المرور من الذاكرة
+unset ALK_KEYSTORE_PASS ALK_KEY_PASS
+
+echo ""
+echo "=================================================================="
+echo "تم بنجاح بناء وتعمية وتوقيع والتحقق من APK الإطلاق:"
+echo "$FINAL_APK"
+echo "=================================================================="
+echo "تذكير: ثبّت التحديث مباشرة فوق النسخة السابقة (لا تحذف التطبيق القديم)."
+
+--------------------------------------------------------------------------------
+5) إعداد الأمان داخل Android APK (ما هو مُفعّل تلقائياً في هذا المشروع)
+--------------------------------------------------------------------------------
+- applicationId ثابت: com.alkahlani.accounting.erp
+- versionCode / versionName في app/build.gradle (يُرفع versionCode مع كل إصدار جديد).
+- allowBackup="false" و fullBackupContent="false" في AndroidManifest.xml.
+- usesCleartextTraffic="false" + network_security_config.xml (HTTPS فقط وشهادات النظام فقط).
+- FLAG_SECURE مفعّل لحجب لقطات الشاشة وتسجيل الشاشة في الشاشات الحساسة.
+- R8 / ProGuard مفعّل في release (minifyEnabled true, shrinkResources true, إزالة Log.*).
+- SQLCipher AES-256 بمفتاح عشوائي مخزّن داخل Android Keystore (StrongBox عند توفره).
+- نظام ترحيل آمن (schemaVersion) مع لقطة مؤقتة وتراجع تلقائي (Rollback) عند الفشل.
+- فحص سلامة التطبيق (كشف Root + التحقق من وجود توقيع APK).
+
+تفعيل بصمات SPKI Certificate Pinning (اختياري ومتقدم):
+  1) استخرج البصمة الحالية والمحتملة الاحتياطية بأمر:
+     openssl s_client -servername ysgiftuthmsztoedqeyy.supabase.co \
+       -connect ysgiftuthmsztoedqeyy.supabase.co:443 </dev/null 2>/dev/null \
+       | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der \
+       | openssl dgst -sha256 -binary | openssl enc -base64
+  2) أضف البصمة الأساسية + بصمة CA احتياطية داخل:
+     android-apk/app/src/main/res/xml/network_security_config.xml
+  3) لا تضع بصمة واحدة فقط بدون بصمة احتياطية حتى لا يتعطل الاتصال عند تجديد الشهادة.
+
+--------------------------------------------------------------------------------
+6) إعداد موقع الاستضافة السحابية (Supabase) والجداول وسياسات RLS
+--------------------------------------------------------------------------------
+1. أنشئ مشروعاً جديداً في Supabase أو افتح مشروعك الحالي.
+2. انتقل إلى: SQL Editor -> New query.
+3. انسخ كامل محتوى الملف:
+     database/supabase_schema_rls.sql
+   ثم الصقه واضغط Run.
+   هذا ينشئ جميع الجداول (بما فيها master_items و branch_item_stocks) ويفعّل سياسات
+   العزل الأمني Row Level Security (RLS) بحيث لا يرى أي مشترك بيانات مشترك آخر.
+4. انتقل إلى: Authentication -> Providers -> Email وفعّل التسجيل/الدخول بالبريد وكلمة المرور.
+5. لا تعطّل RLS أبداً على أي جدول يحتوي على بيانات مالية أو محاسبية.
+
+من أين تستخرج رابط الاستضافة والمفتاح العام (Publishable Key)؟
+  - افتح مشروعك في لوحة Supabase.
+  - اذهب إلى: Project Settings -> API (أو Data API).
+  - انسخ:
+      * Project URL  -> الرابط الحالي للمشروع: https://ysgiftuthmsztoedqeyy.supabase.co
+      * Publishable Key (أو anon public key) -> يُستخدم فقط في التطبيق العام.
+  - تحذير حاسم:
+      * ممنوع تماماً وضع service_role_key أو Secret Key داخل التطبيق أو Termux أو Git!
+
+كيف تغيّر رابط الاستضافة والمفتاح العام لاحقاً بأمان؟
+  1. افتح الملف: utils/cloudSyncService.ts
+  2. عدّل الثابتين:
+       DEFAULT_SUPABASE_URL
+       DEFAULT_SUPABASE_PUBLISHABLE_KEY
+  3. حدّث النطاق داخل: android-apk/app/src/main/res/xml/network_security_config.xml
+  4. ارفع versionCode في android-apk/app/build.gradle وأعد بناء Release APK بنفس Keystore.
+  5. لا تنسَ تنفيذ database/supabase_schema_rls.sql على المشروع السحابي الجديد أولاً.
+
+--------------------------------------------------------------------------------
+7) تجنّب امتلاء المساحة السحابية (نظام الأرشفة Archive-Then-Prune)
+--------------------------------------------------------------------------------
+1. افتح التطبيق وسجّل دخولك إلى بوابة المطور المخفية (OwnerPortalView).
+2. ادخل تبويب الأرشفة السحابية.
+3. اختر جدولاً قابلاً للأرشفة (مثل الفواتير أو القيود القديمة الأقدم من سنة/سنتين).
+4. اضغط تصدير الأرشيف إلى هاتف المطور (.alkarchive) وانتظر التحقق من بصمة SHA-256.
+5. لا تنفّذ الحذف السحابي (Prune) أبداً إلا بعد حفظ الملف المؤرشف والتحقق من بصمته بنجاح.
+6. تبقى بيانات العميل الكاملة محفوظة في قاعدة SQLCipher المحلية على جهازه دون تأثر.
+7. يمكن تفعيل السحب الدوري (يدوي / كل يومين / أسبوعي) لمراقبة النمو وتفادي امتلاء الخطة.
+
+--------------------------------------------------------------------------------
+8) التحقق قبل توزيع التحديث للمستخدمين
+--------------------------------------------------------------------------------
+[ ] تم رفع versionCode عن الإصدار المثبت حالياً.
+[ ] تم استخدام نفس applicationId ونفس ملف Keystore.
+[ ] تم التحقق من التوقيع باستخدام apksigner verify.
+[ ] تم تثبيت APK فوق النسخة السابقة على جهاز حقيقي والتأكد من بقاء جميع البيانات.
+[ ] تم فحص عدم وجود أي نصوص سرية أو service_role_key أو أسماء استضافة في واجهة المستخدم.
+================================================================================

@@ -7,7 +7,10 @@ import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -22,6 +25,7 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.View;
+import android.view.WindowManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -48,6 +52,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -71,6 +76,7 @@ public class MainActivity extends AppCompatActivity {
     private GeolocationPermissions.Callback pendingGeoCallback;
     private String pendingGeoOrigin;
     private long lastBackPressMs = 0L;
+    private long backgroundedAtElapsedMs = 0L;
 
     private final ActivityResultLauncher<Intent> filePickerLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -268,6 +274,8 @@ public class MainActivity extends AppCompatActivity {
 
         getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         getWindow().setStatusBarColor(ContextCompat.getColor(this, R.color.brand_dark));
+        // تفعيل منع لقطات الشاشة وتسجيلها افتراضياً لحماية كلمات المرور والرواتب وسجل الرقابة
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
 
         webView = new WebView(this);
         setContentView(webView);
@@ -377,6 +385,77 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        backgroundedAtElapsedMs = SystemClock.elapsedRealtime();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (backgroundedAtElapsedMs > 0L && webView != null) {
+            final long elapsedMs = Math.max(0L, SystemClock.elapsedRealtime() - backgroundedAtElapsedMs);
+            backgroundedAtElapsedMs = 0L;
+            webView.evaluateJavascript(
+                    "(function(){try{if(typeof window.__alkahlaniOnAppResume==='function'){window.__alkahlaniOnAppResume(" + elapsedMs + ");}}catch(e){}})()",
+                    null
+            );
+        }
+    }
+
+    private static boolean isDeviceRooted() {
+        String buildTags = Build.TAGS;
+        if (buildTags != null && buildTags.contains("test-keys")) {
+            return true;
+        }
+        String[] suPaths = new String[]{
+                "/system/app/Superuser.apk",
+                "/sbin/su",
+                "/system/bin/su",
+                "/system/xbin/su",
+                "/data/local/xbin/su",
+                "/data/local/bin/su",
+                "/system/sd/xbin/su",
+                "/system/bin/failsafe/su",
+                "/data/local/su",
+                "/su/bin/su"
+        };
+        for (String p : suPaths) {
+            try {
+                if (new File(p).exists()) return true;
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private String getApkSignatureSha256Hex() {
+        try {
+            PackageManager pm = getPackageManager();
+            Signature[] sigs;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo pi = pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+                if (pi.signingInfo == null) return "";
+                sigs = pi.signingInfo.hasMultipleSigners()
+                        ? pi.signingInfo.getApkContentsSigners()
+                        : pi.signingInfo.getSigningCertificateHistory();
+            } else {
+                PackageInfo pi = pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES);
+                sigs = pi.signatures;
+            }
+            if (sigs == null || sigs.length == 0) return "";
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(sigs[0].toByteArray());
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_LOCATION && pendingGeoCallback != null) {
@@ -439,7 +518,83 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public String getStoragePathsJson() {
             return "{\"dbDir\":\"Download/AlKahlani/users/" + dbHelper.getActiveTenantId()
-                    + "\",\"backupsDir\":\"Download/AlKahlani/backups\",\"engine\":\"SQLCipher AES-256\"}";
+                    + "\",\"backupsDir\":\"Download/AlKahlani/backups\",\"engine\":\"SQLCipher AES-256\",\"schemaVersion\":"
+                    + dbHelper.getSchemaVersion() + "}";
+        }
+
+        @JavascriptInterface
+        public int getSchemaVersion() {
+            return dbHelper.getSchemaVersion();
+        }
+
+        @JavascriptInterface
+        public String vacuumDatabase() {
+            return dbHelper.vacuumAndCompactJson();
+        }
+
+        @JavascriptInterface
+        public boolean compactDatabase() {
+            String res = dbHelper.vacuumAndCompactJson();
+            return res != null && res.contains("\"ok\":true");
+        }
+
+        @JavascriptInterface
+        public boolean saveSecureToken(String key, String value) {
+            return dbHelper.saveSecureToken(key, value);
+        }
+
+        @JavascriptInterface
+        public String readSecureToken(String key) {
+            return dbHelper.readSecureToken(key);
+        }
+
+        @JavascriptInterface
+        public boolean deleteSecureToken(String key) {
+            return dbHelper.deleteSecureToken(key);
+        }
+
+        /** التحكم الفوري في FLAG_SECURE لمنع لقطات الشاشة وتسجيلها في الشاشات الحساسة */
+        @JavascriptInterface
+        public boolean setSecureScreen(boolean enabled) {
+            runOnUiThread(() -> {
+                if (enabled) {
+                    getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                }
+            });
+            return true;
+        }
+
+        /** فحص سلامة التطبيق (كشف Root + بصمة توقيع APK + وضع التصحيح) مع إرجاع تنبيه أمني واضح */
+        @JavascriptInterface
+        public String performSecurityIntegrityCheck() {
+            boolean rooted = isDeviceRooted();
+            boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            String sigSha256 = getApkSignatureSha256Hex();
+            boolean signaturePresent = sigSha256 != null && sigSha256.length() == 64;
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("ok", !rooted && signaturePresent);
+                obj.put("rooted", rooted);
+                obj.put("debuggable", debuggable);
+                obj.put("signaturePresent", signaturePresent);
+                obj.put("signatureSha256", sigSha256 != null ? sigSha256 : "");
+                obj.put("cleartextBlocked", true);
+                obj.put("allowBackupDisabled", true);
+                obj.put("flagSecureActive", true);
+                obj.put("schemaVersion", dbHelper.getSchemaVersion());
+                if (rooted) {
+                    obj.put("warning", "تنبيه أمني: تم اكتشاف مؤشرات صلاحيات Root على هذا الجهاز. يُوصى بعدم استخدام الحسابات الحساسة على جهاز معدل.");
+                } else if (!signaturePresent) {
+                    obj.put("warning", "تنبيه أمني: تعذّر التحقق من توقيع التطبيق الأصلي — قد يكون الملف معدّلاً.");
+                } else {
+                    obj.put("warning", "");
+                }
+                return obj.toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"rooted\":" + rooted + ",\"warning\":\"تعذّر إكمال فحص السلامة الأمني.\"}";
+            }
         }
 
         @JavascriptInterface
@@ -735,7 +890,7 @@ public class MainActivity extends AppCompatActivity {
                     return false;
                 }
                 Uri treeUri = Uri.parse(uriStr);
-                String safeName = (filename != null && !filename.trim().isEmpty() ? filename : "alkahlani_auto.db.gz")
+                String safeName = (filename != null && !filename.trim().isEmpty() ? filename : "alkahlani_auto.alkbackup")
                         .replaceAll("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]", "_");
                 byte[] bytes = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
                 String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);

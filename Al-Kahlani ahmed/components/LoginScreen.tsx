@@ -636,12 +636,16 @@ export function LoginScreen() {
           </div>
 
           <div className="pt-2 lg:pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/80">
-            <span>
-              الدعم الفني:{' '}
-              <span dir="ltr" className="font-mono text-white font-semibold" data-testid="login-support-phone">
-                {oc.ownerPhone || '737216610'}
+            {state.settings.phone && state.settings.phone.trim() !== (oc.ownerPhone || '').trim() ? (
+              <span>
+                هاتف المنشأة:{' '}
+                <span dir="ltr" className="font-mono text-white font-semibold" data-testid="login-support-phone">
+                  {state.settings.phone}
+                </span>
               </span>
-            </span>
+            ) : (
+              <span className="text-white/60 text-[10.5px]">نظام محاسبة سحابي مشفّر بالكامل</span>
+            )}
             {state.settings.syncConfig?.licenseLockedLocally && (
               <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
                 <ShieldCheck className="w-3.5 h-3.5" />
@@ -716,7 +720,7 @@ export function LoginScreen() {
                         setPassword('');
                         setLoginError('');
                       }}
-                      className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[10.5px] font-bold text-amber-900 dark:text-amber-200 hover:bg-amber-100 cursor-pointer"
+                      className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-[10.5px] font-bold text-amber-900 dark:text-amber-200 hover:bg-amber-100 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       بداية نظيفة
                     </button>

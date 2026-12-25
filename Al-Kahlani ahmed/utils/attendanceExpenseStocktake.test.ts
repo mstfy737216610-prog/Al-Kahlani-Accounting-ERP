@@ -473,7 +473,7 @@ test('Daily expense cashbox settlement: 0 kept to salary, partial deducts paid a
     createdAt: '2026-12-01T10:00:00Z',
   });
 
-  // 1) Took 0 today => full 1,500 daily allowance remains owed in monthly payroll (61,500)
+  // 1) Took 0 today => daily allowance is SEPARATE and is NEVER added to salary (stays 60,000)
   const zeroSummary = computeMonthlyAttendanceSummary({
     employee: emp,
     monthIso: '2026-12',
@@ -485,9 +485,9 @@ test('Daily expense cashbox settlement: 0 kept to salary, partial deducts paid a
   });
   assert.equal(zeroSummary.earnedDailyAllowance, 1500);
   assert.equal(zeroSummary.withdrawnThisMonth, 0);
-  assert.equal(zeroSummary.netPayableBalance, 61500);
+  assert.equal(zeroSummary.netPayableBalance, 60000);
 
-  // 2) Took partial 500 from cashbox => remaining 1,000 owed with salary (total 61,000; zero double-payment)
+  // 2) Took partial 500 from cashbox (within cap 1,500) => salary remains 60,000
   const partialSummary = computeMonthlyAttendanceSummary({
     employee: emp,
     monthIso: '2026-12',
@@ -497,11 +497,11 @@ test('Daily expense cashbox settlement: 0 kept to salary, partial deducts paid a
     todayIso: '2026-12-01',
     employeeVouchers: [makeVch('general_expense', 500, 'v1')],
   });
-  assert.equal(partialSummary.withdrawnThisMonth, 500);
+  assert.equal(partialSummary.withdrawnThisMonth, 0);
   assert.equal(partialSummary.excessDailyExpenseDeduction, 0);
-  assert.equal(partialSummary.netPayableBalance, 61000);
+  assert.equal(partialSummary.netPayableBalance, 60000);
 
-  // 3) Took full 1,500 from cashbox => monthly payroll owes only baseSalary 60,000
+  // 3) Took full 1,500 from cashbox (at cap) => salary remains 60,000
   const fullSummary = computeMonthlyAttendanceSummary({
     employee: emp,
     monthIso: '2026-12',
@@ -513,7 +513,7 @@ test('Daily expense cashbox settlement: 0 kept to salary, partial deducts paid a
   });
   assert.equal(fullSummary.netPayableBalance, 60000);
 
-  // 4) Took excess 2,000 + salary advance 10,000 => 61,500 - 12,000 = 49,500
+  // 4) Took excess 2,000 (500 over cap) + salary advance 10,000 => 60,000 - 500 - 10,000 = 49,500
   const excessAndAdvance = computeMonthlyAttendanceSummary({
     employee: emp,
     monthIso: '2026-12',
@@ -524,7 +524,7 @@ test('Daily expense cashbox settlement: 0 kept to salary, partial deducts paid a
     employeeVouchers: [makeVch('general_expense', 2000, 'v3'), makeVch('salary_payment', 10000, 'v4')],
   });
   assert.equal(excessAndAdvance.excessDailyExpenseDeduction, 500);
-  assert.equal(excessAndAdvance.withdrawnThisMonth, 12000);
+  assert.equal(excessAndAdvance.withdrawnThisMonth, 10000);
   assert.equal(excessAndAdvance.netPayableBalance, 49500);
 
   // 5) Multi-branch isolation: voucher in br-2 for same name must NOT count against br-1 employee
@@ -538,8 +538,8 @@ test('Daily expense cashbox settlement: 0 kept to salary, partial deducts paid a
     todayIso: '2026-12-01',
     employeeVouchers: [makeVch('general_expense', 500, 'v1'), otherBranchVch],
   });
-  assert.equal(branchIsolated.withdrawnThisMonth, 500);
-  assert.equal(branchIsolated.netPayableBalance, 61000);
+  assert.equal(branchIsolated.withdrawnThisMonth, 0);
+  assert.equal(branchIsolated.netPayableBalance, 60000);
 });
 
 

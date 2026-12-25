@@ -11,9 +11,9 @@ import {
 } from './reportBuilders';
 import { createSeedState } from './testFixtures';
 
-test('UNIFIED_REPORT_CATALOG exposes 22 reports across 5 category groups', () => {
+test('UNIFIED_REPORT_CATALOG exposes 24 reports across 5 category groups', () => {
   assert.equal(REPORT_CATEGORY_GROUPS.length, 5);
-  assert.equal(UNIFIED_REPORT_CATALOG.length, 22);
+  assert.equal(UNIFIED_REPORT_CATALOG.length, 24);
   const categoryIds = new Set(REPORT_CATEGORY_GROUPS.map((g) => g.id));
   assert.ok(UNIFIED_REPORT_CATALOG.every((r) => categoryIds.has(r.category)));
 });

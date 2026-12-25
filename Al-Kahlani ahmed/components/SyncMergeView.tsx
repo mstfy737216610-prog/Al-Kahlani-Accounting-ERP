@@ -302,7 +302,7 @@ export const SyncMergeView: React.FC = () => {
     if (!raw) return 'لم تتم المزامنة بعد';
     try {
       const dt = new Date(raw);
-      return dt.toLocaleString('ar-YE', {
+      return dt.toLocaleString('en-GB', {
         year: 'numeric',
         month: 'short',
         day: 'numeric',
@@ -2273,51 +2273,10 @@ export const SyncMergeView: React.FC = () => {
             )}
           </div>
 
-          {/* Safe Factory Reset (Admin Only) */}
+          {/* Factory reset button intentionally centralized inside Settings (Admin/Owner only + DB password) */}
           {isAdmin && (
-            <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/60 rounded-xl p-4">
-              {!confirmReset ? (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-slate-600 dark:text-slate-400">
-                    إعادة تهيئة قاعدة البيانات المحلية وحذف الحركات مع أخذ لقطة أمان مسبقة.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmReset(true)}
-                    className="h-9 px-3.5 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>تصفير قاعدة البيانات</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-red-50 dark:bg-red-950/30 border border-red-300 dark:border-red-800 rounded-lg p-3">
-                  <span className="text-red-800 dark:text-red-200 font-bold">
-                    تحذير: سيتم مسح جميع الفواتير والسندات والأصناف الحالية بعد حفظ لقطة أمان. هل أنت متأكد؟
-                  </span>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await saveSafetySnapshot(state, 'أمان تلقائي قبل إعادة التعيين');
-                        resetDemoData();
-                        setConfirmReset(false);
-                        await refreshDiagnostics();
-                      }}
-                      className="h-9 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
-                    >
-                      تأكيد التصفير
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReset(false)}
-                      className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold cursor-pointer"
-                    >
-                      إلغاء
-                    </button>
-                  </div>
-                </div>
-              )}
+            <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-2.5 text-[11px] text-slate-600 dark:text-slate-400">
+              لأسباب أمنية، تم نقل خيار «تصفير قاعدة البيانات» و«الاستعادة المحمية بكلمة المرور» إلى قسم <strong>الإعدادات</strong> حصراً.
             </div>
           )}
         </div>

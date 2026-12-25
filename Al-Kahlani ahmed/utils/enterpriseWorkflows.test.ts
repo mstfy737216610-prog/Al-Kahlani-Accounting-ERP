@@ -312,11 +312,11 @@ describe('Dual Employee Payroll & Attendance Calculations', () => {
     assert.equal(summary.earnedDailyAllowance, 6000);
     assert.equal(summary.delayPenaltyAmount, 500);
     assert.equal(summary.excessDailyExpenseDeduction, 2000);
-    // Total entitlement = 100000 + 6000 - 500 = 105500; minus 8000 already paid from cashbox = 97500 remaining (no double-pay)
-    assert.equal(summary.netPayableBalance, 100000 + 6000 - 500 - 8000);
+    // Daily expense is strictly separate from salary; only the 2000 excess over 6000 cap is deducted
+    assert.equal(summary.netPayableBalance, 100000 - 500 - 2000);
     assert.equal(summary.exceedsPayableCap, false);
 
-    // Over-withdrawal exceeding baseSalary + earnedDailyAllowance triggers exceedsPayableCap
+    // Over-withdrawal exceeding baseSalary triggers exceedsPayableCap
     const hugeAdvance: Voucher = {
       ...vouchers[0],
       id: 'v-emp-adv-2',

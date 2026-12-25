@@ -2,13 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   countMarkerDigits,
+  evaluateAppLockState,
   evaluateSubscriptionAccess,
   generateBranchJoinKey,
+  generateCloudSyncGrantToken,
   generateHardwareLicenseKey,
   getExpectedDigitCounts,
   hashMasterKey,
+  isCloudSyncAllowedForSubscriber,
   isValidBranchJoinKeyFormat,
   normalizeBranchJoinKey,
+  validateCloudSyncGrantToken,
   validateHardwareLicenseKey,
 } from './licenseEngine';
 
@@ -68,7 +72,7 @@ test('4-year key encodes exact scattered digit counts (5:5, 7:8, 8:6, 9:4) and v
   assert.ok((check.daysRemaining ?? 0) > 700);
 });
 
-test('Multi-device support allows valid license keys to activate across branch devices without hardware lock', () => {
+test('Strict device binding rejects ALK license keys copied to a different device ID', () => {
   const gen = generateHardwareLicenseKey({
     deviceFingerprint: FP_CLIENT_A,
     years: 2,
@@ -82,8 +86,17 @@ test('Multi-device support allows valid license keys to activate across branch d
     referenceDate: '2026-12-06',
     secret: TEST_SECRET,
   });
-  assert.equal(checkOther.valid, true);
-  assert.equal(checkOther.years, 2);
+  assert.equal(checkOther.valid, false);
+  assert.equal(checkOther.reason, 'device_mismatch');
+
+  const checkSame = validateHardwareLicenseKey({
+    key: gen.key,
+    currentDeviceFingerprint: FP_CLIENT_A,
+    referenceDate: '2026-12-06',
+    secret: TEST_SECRET,
+  });
+  assert.equal(checkSame.valid, true);
+  assert.equal(checkSame.years, 2);
 });
 
 test('Tampering with extra marker digit or swapped positions is rejected', () => {
@@ -228,5 +241,145 @@ test('Branch join key generator & normalizer (BR-XXXX-XXXX) and subscription acc
     'branch_limit'
   );
 });
+
+test('Cloud sync is disabled by default for new subscribers and unlocked only by valid timed device-bound SYN grant', () => {
+  const defaultCheck = isCloudSyncAllowedForSubscriber({
+    subscriptionMode: 'drive_only',
+    cloudSyncGrant: undefined,
+    currentDeviceFingerprint: FP_CLIENT_A,
+    todayIso: '2026-12-23',
+    secret: TEST_SECRET,
+  });
+  assert.equal(defaultCheck.allowed, false);
+
+  const grant = generateCloudSyncGrantToken({
+    deviceFingerprint: FP_CLIENT_A,
+    days: 10,
+    issueDate: '2026-12-20',
+    secret: TEST_SECRET,
+  });
+  assert.equal(grant.expiresAt, '2026-12-30');
+  assert.match(grant.token, /^SYN-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}$/);
+
+  const validRes = validateCloudSyncGrantToken({
+    token: grant.token,
+    currentDeviceFingerprint: FP_CLIENT_A,
+    referenceDate: '2026-12-23',
+    secret: TEST_SECRET,
+  });
+  assert.equal(validRes.valid, true);
+  assert.equal(validRes.daysRemaining, 7);
+
+  const allowedRes = isCloudSyncAllowedForSubscriber({
+    subscriptionMode: 'cloud_and_drive',
+    cloudSyncGrant: { token: grant.token, enabled: true, expiresAt: grant.expiresAt },
+    currentDeviceFingerprint: FP_CLIENT_A,
+    todayIso: '2026-12-23',
+    secret: TEST_SECRET,
+  });
+  assert.equal(allowedRes.allowed, true);
+
+  const wrongDevice = validateCloudSyncGrantToken({
+    token: grant.token,
+    currentDeviceFingerprint: FP_CLIENT_B,
+    referenceDate: '2026-12-23',
+    secret: TEST_SECRET,
+  });
+  assert.equal(wrongDevice.valid, false);
+  assert.equal(wrongDevice.reason, 'device_mismatch');
+
+  const expired = validateCloudSyncGrantToken({
+    token: grant.token,
+    currentDeviceFingerprint: FP_CLIENT_A,
+    referenceDate: '2027-01-02',
+    secret: TEST_SECRET,
+  });
+  assert.equal(expired.valid, false);
+  assert.equal(expired.reason, 'expired');
+
+  const tampered = validateCloudSyncGrantToken({
+    token: grant.token.slice(0, -1) + (grant.token.endsWith('A') ? 'B' : 'A'),
+    currentDeviceFingerprint: FP_CLIENT_A,
+    referenceDate: '2026-12-23',
+    secret: TEST_SECRET,
+  });
+  assert.equal(tampered.valid, false);
+  assert.equal(tampered.reason, 'tampered');
+});
+
+test('evaluateAppLockState enforces in-app trial hard lock after expiry and validates device-bound activation keys', () => {
+  const activeTrial = evaluateAppLockState({
+    isOwnerPortal: false,
+    isOrgImported: false,
+    manualLockEnforced: false,
+    hasRegisteredAccount: true,
+    storedActivation: null,
+    currentDeviceFingerprint: FP_CLIENT_A,
+    todayIso: '2026-12-25',
+    trialStartIso: '2026-12-20',
+    trialDays: 14,
+    secret: TEST_SECRET,
+  });
+  assert.equal(activeTrial.locked, false);
+  assert.equal(activeTrial.reason, 'unlocked_trial');
+
+  const expiredTrial = evaluateAppLockState({
+    isOwnerPortal: false,
+    isOrgImported: false,
+    manualLockEnforced: false,
+    hasRegisteredAccount: true,
+    storedActivation: null,
+    currentDeviceFingerprint: FP_CLIENT_A,
+    todayIso: '2027-01-10',
+    trialStartIso: '2026-12-20',
+    trialDays: 14,
+    secret: TEST_SECRET,
+  });
+  assert.equal(expiredTrial.locked, true);
+  assert.equal(expiredTrial.reason, 'trial_expired');
+
+  const wrongKey = generateHardwareLicenseKey({
+    deviceFingerprint: FP_CLIENT_B,
+    years: 1,
+    issueDate: '2027-01-01',
+    secret: TEST_SECRET,
+  });
+  const lockedWrongKey = evaluateAppLockState({
+    isOwnerPortal: false,
+    isOrgImported: false,
+    manualLockEnforced: false,
+    hasRegisteredAccount: true,
+    storedActivation: { key: wrongKey.key, activatedAt: '2027-01-01', isMaster: false },
+    currentDeviceFingerprint: FP_CLIENT_A,
+    todayIso: '2027-01-10',
+    trialStartIso: '2026-12-20',
+    trialDays: 14,
+    secret: TEST_SECRET,
+  });
+  assert.equal(lockedWrongKey.locked, true);
+  assert.equal(lockedWrongKey.reason, 'license_invalid');
+
+  const validKey = generateHardwareLicenseKey({
+    deviceFingerprint: FP_CLIENT_A,
+    years: 1,
+    issueDate: '2027-01-01',
+    secret: TEST_SECRET,
+  });
+  const unlockedValidKey = evaluateAppLockState({
+    isOwnerPortal: false,
+    isOrgImported: false,
+    manualLockEnforced: true,
+    hasRegisteredAccount: true,
+    storedActivation: { key: validKey.key, activatedAt: '2027-01-01', isMaster: false },
+    currentDeviceFingerprint: FP_CLIENT_A,
+    todayIso: '2027-01-10',
+    trialStartIso: '2026-12-20',
+    trialDays: 14,
+    secret: TEST_SECRET,
+  });
+  assert.equal(unlockedValidKey.locked, false);
+  assert.equal(unlockedValidKey.reason, 'unlocked_license');
+});
+
 
 

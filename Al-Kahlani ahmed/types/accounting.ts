@@ -312,6 +312,8 @@ export interface Warehouse {
   name: string;
   location: string;
   isPrimary: boolean;
+  /** معرّفات المستخدمين المرتبطين بالمخزن (عند تركها فارغة يتاح لجميع مستخدمي الفرع) */
+  assignedUserIds?: string[];
   syncFlag?: SyncFlag;
   createdAt?: string;
   updatedAt?: string;
@@ -361,10 +363,58 @@ export interface InventoryItem {
   specialGroupId: string | null;
   extraUnits?: ItemExtraUnit[];
   stockByWarehouse: Record<string, number>;
+  /** أرشفة ناعمة بدلاً من الحذف النهائي (No Hard Delete) */
+  isArchived?: boolean;
   syncFlag?: SyncFlag;
   createdAt: string;
   updatedAt?: string;
   lastSyncTime?: number;
+}
+
+/**
+ * الطبقة 1 (مشتركة لكل فروع الشركة الواحدة): بطاقة التعريف المركزية للصنف ووحداته فقط
+ */
+export interface MasterCatalogItem {
+  globalId: string;
+  userId?: string;
+  code: string;
+  barcode?: string;
+  name: string;
+  activeIngredient?: string;
+  specialGroupId: string | null;
+  unit: ItemUnit;
+  itemType: ItemType;
+  extraUnits: Array<{
+    id: string;
+    unitName: string;
+    barcode?: string;
+    packFactor: number;
+  }>;
+  /** سعر بيع موحّد اختياري يفعّله الأدمن فقط */
+  unifiedSellPrice?: number | null;
+  isArchived: boolean;
+  createdAt: string;
+  updatedAt: string;
+  syncFlag?: SyncFlag;
+}
+
+/**
+ * الطبقة 2 (معزولة لكل فرع): الكمية المتوفرة وحد التنبيه وأسعار الفرع المحلية
+ */
+export interface BranchItemStock {
+  id: string;
+  globalId: string;
+  branchId: string;
+  userId?: string;
+  stockByWarehouse: Record<string, number>;
+  reorderLevel: number;
+  costPrice: number;
+  sellPrice: number;
+  minSellPrice?: number;
+  maxSellPrice?: number;
+  expiryDate?: string;
+  updatedAt: string;
+  syncFlag?: SyncFlag;
 }
 
 export type InvoiceType = 'sale' | 'purchase' | 'sale_return' | 'purchase_return';
@@ -1053,9 +1103,13 @@ export interface MessagingSettings {
   mode: 'auto' | 'manual';
   defaultChannel: 'whatsapp' | 'sms' | 'both';
   sendOnSaleInvoice: boolean;
+  sendOnCreditInvoice?: boolean;
   sendOnReceiptVoucher: boolean;
+  sendOnPaymentVoucher?: boolean;
+  useCustomTemplates?: boolean;
   invoiceTemplate: string;
   receiptTemplate: string;
+  paymentTemplate?: string;
   overdueTemplate: string;
   blocks?: MessagingBlocksConfig;
   receiptBlocks?: MessagingBlocksConfig;
@@ -1139,8 +1193,20 @@ export interface AppSettings {
   branchLockedDates?: Record<string, string>;
   /** وضع الاشتراك للمشترك: سحابي + درايف أو محلي + درايف فقط */
   subscriptionMode?: 'cloud_and_drive' | 'drive_only';
+  /** مهلة القفل التلقائي عند ترك التطبيق بالخلفية أو الخمول (بالدقائق — الافتراضي 5 دقائق، 0 = فوري) */
+  autoLockTimeoutMinutes?: 0 | 1 | 5 | 15 | 30;
+  /** الطباعة التلقائية مباشرة بعد حفظ الفاتورة */
+  autoPrintAfterSave?: boolean;
+  /** مقاس ورق الطباعة الافتراضي للفواتير والسندات */
+  defaultPrintPaper?: 'a4' | 'a5' | 'thermal80' | 'thermal58';
+  /** حجم خط الطباعة */
+  printFontScale?: 'sm' | 'md' | 'lg';
+  /** إظهار شعار الشركة في شاشات العمل اليومية (الافتراضي: false — يظهر في الطباعة وPDF فقط) */
+  showLogoOnScreen?: boolean;
   /** سياسة النسخ الاحتياطي الكامل: سنوي فقط أو يدوي للأدمن فقط (إيقاف النسخ التلقائي اليومي المتضخّم) */
   backupPolicy?: 'annual_only' | 'manual_only';
+  /** تفعيل سعر بيع موحّد لجميع الفروع من الأدمن (اختياري) */
+  unifiedItemPricingEnabled?: boolean;
   /** سنة آخر نسخة احتياطية سنوية مكتملة */
   lastAnnualBackupYear?: number;
   /** رابط دليل الاستخدام المصوّر (PDF) القابل للتحديث من بوابة المطور */
@@ -1149,6 +1215,26 @@ export interface AppSettings {
   dbPasswordConfiguredAt?: string;
   /** سجل جدول السحب والأرشفة الدورية لبوابة المطور */
   ownerPullSchedule?: 'manual' | 'every_2_days' | 'weekly';
+  /** لوحة ألوان النظام المختارة من الإعدادات */
+  themeColor?: ThemeColorPreset;
+  /** هل أكمل المالك معالج إنشاء وتسمية قاعدة البيانات المشفّرة عند فتح الحساب الجديد */
+  databaseSetupCompleted?: boolean;
+  /** تاريخ بداية الفترة التجريبية الداخلية (YYYY-MM-DD) — لا يُعاد تصفيره بعد التسجيل */
+  trialStartIso?: string;
+  /** تصريح مزامنة سحابية مؤقت صادر من المطور ومرتبط بمعرّف الجهاز */
+  cloudSyncGrant?: CloudSyncGrant;
+}
+
+export type ThemeColorPreset = 'navy' | 'emerald' | 'royal' | 'crimson' | 'teal' | 'gold';
+
+export interface CloudSyncGrant {
+  token: string;
+  enabled: boolean;
+  grantedAt: string;
+  expiresAt: string;
+  deviceFingerprint: string;
+  days?: number;
+  notes?: string;
 }
 
 export interface OwnerSubscriptionSettings {
@@ -1230,6 +1316,12 @@ export interface AppState {
   alertActions?: AlertActionRecord[];
   syncOutbox?: SyncOutboxEntry[];
   deviceSessions?: DeviceSessionRecord[];
+  /** الدليل المركزي الموحّد للأصناف والوحدات (مشترك لكل فروع الشركة) */
+  masterItems?: MasterCatalogItem[];
+  /** كميات وأسعار الأصناف المعزولة لكل فرع */
+  branchItemStocks?: BranchItemStock[];
+  /** رقم نسخة بنية قاعدة البيانات للترحيل التدريجي الآمن */
+  schemaVersion?: number;
   auditLogs: AuditLogEntry[];
   settings: AppSettings;
 }

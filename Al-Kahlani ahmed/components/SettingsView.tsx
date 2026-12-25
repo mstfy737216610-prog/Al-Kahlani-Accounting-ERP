@@ -1,23 +1,33 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
-  BookOpen,
+  Check,
   Clock,
-  FileText,
+  Copy,
   ImagePlus,
+  KeyRound,
+  Lock,
   MessageSquare,
+  Palette,
   Plus,
+  RotateCcw,
+  ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { DEFAULT_BRAND_LOGO } from '../assets/brandLogo';
 import { NumberingStudioPanel } from './NumberingStudioPanel';
-import { VisualUserManualModal } from './VisualUserManualModal';
+import { saveSafetySnapshot } from '../utils/databaseEngine';
+import {
+  loadSavedDbKeyEscrowEnvelope,
+  unwrapDbKeyWithPassphrase,
+} from '../utils/backupEncryption';
 import {
   MESSAGE_BLOCK_LABELS,
   buildOwnerWhatsAppReport,
   buildVisualBlockMessage,
   buildWhatsAppUrl,
+  formatTemplateMessage,
   getResolvedAlertSchedule,
   getResolvedMessaging,
   resolveMessagingBlocks,
@@ -26,7 +36,9 @@ import {
   MAX_IMAGE_ASSET_BYTES,
   compressImageDataUrlToMaxBytes,
 } from '../utils/cloudSyncService';
-import type { MessageBlockKey } from '../types/accounting';
+import { THEME_COLOR_PRESETS } from '../utils/themePresets';
+import { getDeviceFingerprint, isCloudSyncAllowedForSubscriber, loadLastSeenEpochDay } from '../utils/licenseEngine';
+import type { MessageBlockKey, ThemeColorPreset } from '../types/accounting';
 
 export function SettingsView() {
   const {
@@ -40,11 +52,15 @@ export function SettingsView() {
     updateSettings,
     pickDailyBackupFolder,
     runDailyFolderBackupNow,
+    resetDemoData,
+    activateCloudSyncGrant,
     pushToast,
   } = useStore();
-  const [tab, setTab] = useState<'invoices' | 'numbering' | 'messaging' | 'alerts_schedule' | 'items' | 'display' | 'srs'>(() => {
+  const [syncGrantInput, setSyncGrantInput] = useState('');
+  const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+  const [tab, setTab] = useState<'invoices' | 'numbering' | 'messaging' | 'alerts_schedule' | 'items' | 'display'>(() => {
     if (deepLink?.nav === 'settings' && deepLink.tab) {
-      const allowed = ['invoices', 'numbering', 'messaging', 'alerts_schedule', 'items', 'display', 'srs'];
+      const allowed = ['invoices', 'numbering', 'messaging', 'alerts_schedule', 'items', 'display'];
       if (allowed.includes(deepLink.tab)) return deepLink.tab as 'invoices';
     }
     return 'invoices';
@@ -52,7 +68,7 @@ export function SettingsView() {
 
   useEffect(() => {
     if (deepLink?.nav === 'settings' && deepLink.tab) {
-      const allowed = ['invoices', 'numbering', 'messaging', 'alerts_schedule', 'items', 'display', 'srs'];
+      const allowed = ['invoices', 'numbering', 'messaging', 'alerts_schedule', 'items', 'display'];
       if (allowed.includes(deepLink.tab)) {
         setTab(deepLink.tab as typeof tab);
       }
@@ -60,7 +76,11 @@ export function SettingsView() {
     }
   }, [deepLink, clearDeepLink]);
   const [newCheckTime, setNewCheckTime] = useState('16:00');
-  const [manualOpen, setManualOpen] = useState(false);
+  const [activeTemplateKey, setActiveTemplateKey] = useState<'receiptTemplate' | 'invoiceTemplate' | 'paymentTemplate' | 'overdueTemplate'>('receiptTemplate');
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetPassword, setResetPassword] = useState('');
+  const [resetError, setResetError] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
   const logoRef = useRef<HTMLInputElement>(null);
 
   if (!currentUser) return null;
@@ -151,7 +171,6 @@ export function SettingsView() {
           { id: 'alerts_schedule', label: 'جدولة تنبيهات المالك' },
           { id: 'items', label: 'الأصناف والتحويلات' },
           { id: 'display', label: 'الخطوط والواجهة' },
-          { id: 'srs', label: 'وثيقة المتطلبات' },
         ].map((t) => (
           <button
             key={t.id}
@@ -341,6 +360,12 @@ export function SettingsView() {
               checked={s.showPrintTimestamp}
               onChange={(v) => updateSettings({ showPrintTimestamp: v })}
             />
+            <ToggleRow
+              label="الطباعة الفورية والتلقائية بعد الحفظ"
+              hint="عند تعطيلها لن تفتح نافذة المعاينة أو الطباعة تلقائياً بعد حفظ الفاتورة أو السند."
+              checked={Boolean(s.autoPrintAfterSave)}
+              onChange={(v) => updateSettings({ autoPrintAfterSave: v })}
+            />
           </div>
         </div>
       )}
@@ -406,97 +431,243 @@ export function SettingsView() {
               onChange={(v) => updateMessaging({ sendOnSaleInvoice: v })}
             />
             <ToggleRow
-              label="تفعيل الإرسال عند تسجيل سند قبض"
+              label="تفعيل الإرسال عند حفظ فاتورة آجلة"
+              hint="يُرسل إشعاراً بالرصيد المستحق عند إصدار فاتورة بيع آجل (ولا يُعاد الإرسال تلقائياً عند التعديل)."
+              checked={messaging.sendOnCreditInvoice !== false}
+              onChange={(v) => updateMessaging({ sendOnCreditInvoice: v })}
+            />
+            <ToggleRow
+              label="تفعيل الإرسال عند تسجيل سند قبض / دفعة"
               hint="يُشعر العميل بالمبلغ المستلم والرصيد المتبقي مباشرة."
               checked={messaging.sendOnReceiptVoucher}
               onChange={(v) => updateMessaging({ sendOnReceiptVoucher: v })}
             />
+            <ToggleRow
+              label="تفعيل الإرسال عند تسجيل سند صرف"
+              hint="يُشعر المورد أو المستفيد بمبلغ سند الصرف وتفاصيل العملية."
+              checked={Boolean(messaging.sendOnPaymentVoucher)}
+              onChange={(v) => updateMessaging({ sendOnPaymentVoucher: v })}
+            />
           </div>
 
           <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-            {(() => {
-              const currentBlocks = resolveMessagingBlocks(messaging.receiptBlocks || messaging.blocks, 'receipt');
-              const toggleBlock = (key: MessageBlockKey) => {
-                const next = {
-                  order: currentBlocks.order,
-                  enabled: { ...currentBlocks.enabled, [key]: !currentBlocks.enabled[key] },
-                };
-                updateMessaging({ receiptBlocks: next, blocks: next });
-              };
-              const moveBlock = (idx: number, dir: -1 | 1) => {
-                const nextOrder = [...currentBlocks.order];
-                const swapIdx = idx + dir;
-                if (swapIdx < 0 || swapIdx >= nextOrder.length) return;
-                [nextOrder[idx], nextOrder[swapIdx]] = [nextOrder[swapIdx], nextOrder[idx]];
-                const next = { order: nextOrder, enabled: currentBlocks.enabled };
-                updateMessaging({ receiptBlocks: next, blocks: next });
-              };
-              const previewText = buildVisualBlockMessage({
-                blocks: currentBlocks,
-                kind: 'receipt',
-                headerTitle: 'إشعار استلام دفعة',
-                values: {
-                  customerName: 'عميل تجريبي',
-                  docNo: 'RV-01-2026-00012',
-                  date: todayIso,
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-bold text-slate-800 dark:text-slate-100">
+                صيغة الرسائل النصية (SMS / واتساب)
+              </div>
+              <div className="inline-flex gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => updateMessaging({ useCustomTemplates: true })}
+                  className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                    messaging.useCustomTemplates
+                      ? 'bg-brand-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  نص حر مخصص
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateMessaging({ useCustomTemplates: false })}
+                  className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                    !messaging.useCustomTemplates
+                      ? 'bg-brand-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  منشئ العناصر المرئي
+                </button>
+              </div>
+            </div>
+
+            {messaging.useCustomTemplates ? (
+              (() => {
+                const templateMeta: Array<{
+                  key: 'receiptTemplate' | 'invoiceTemplate' | 'paymentTemplate' | 'overdueTemplate';
+                  label: string;
+                  defaultText: string;
+                }> = [
+                  {
+                    key: 'receiptTemplate',
+                    label: 'سند قبض / دفعة',
+                    defaultText: 'تم استلام مبلغ {amount} بتاريخ {date}\nالرصيد السابق: {previousBalance}\nالرصيد الحالي: {balance}\nالمرجع: {docNo}\n{company}{phonePart}',
+                  },
+                  {
+                    key: 'invoiceTemplate',
+                    label: 'فاتورة مبيعات / آجلة',
+                    defaultText: 'فاتورة رقم {docNo} بتاريخ {date}\nالإجمالي: {amount}\nالرصيد الحالي: {balance}\n{company}{phonePart}',
+                  },
+                  {
+                    key: 'paymentTemplate',
+                    label: 'سند صرف',
+                    defaultText: 'تم صرف مبلغ {amount} بتاريخ {date}\nالبيان: {notes}\nالمرجع: {docNo}\n{company}{phonePart}',
+                  },
+                  {
+                    key: 'overdueTemplate',
+                    label: 'تذكير متأخرات',
+                    defaultText: 'تحية طيبة، نذكّركم بالرصيد المستحق: {balance}\nتاريخ الإشعار: {date}\n{company}{phonePart}',
+                  },
+                ];
+                const activeMeta = templateMeta.find((t) => t.key === activeTemplateKey) || templateMeta[0];
+                const currentValue = (messaging[activeMeta.key] as string | undefined) ?? activeMeta.defaultText;
+                const vars = [
+                  ['{customer}', 'اسم العميل'],
+                  ['{amount}', 'المبلغ'],
+                  ['{previousBalance}', 'الرصيد السابق'],
+                  ['{balance}', 'الرصيد الحالي'],
+                  ['{docNo}', 'رقم المستند'],
+                  ['{date}', 'التاريخ'],
+                  ['{notes}', 'البيان'],
+                  ['{company}', 'اسم المتجر'],
+                  ['{phone}', 'رقم التواصل'],
+                ];
+                const previewCustom = formatTemplateMessage(currentValue, {
+                  customer: 'عميل تجريبي',
                   amount: `50,000 ${state.settings.currencySymbol}`,
                   previousBalance: `150,000 ${state.settings.currencySymbol} (عليكم)`,
-                  newBalance: `100,000 ${state.settings.currencySymbol} (عليكم)`,
+                  balance: `100,000 ${state.settings.currencySymbol} (عليكم)`,
+                  docNo: 'RV-01-2026-00012',
+                  date: todayIso,
                   notes: 'دفعة من الحساب',
                   company: state.settings.companyName,
                   phone: state.settings.phone || '770000000',
-                },
-              });
-              return (
-                <>
-                  <div className="font-bold text-slate-800 dark:text-slate-100">
-                    منشئ الرسائل المرئي (بدون أكواد — اسم العميل مخفي افتراضياً)
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                    {currentBlocks.order.map((key, idx) => (
-                      <div
-                        key={key}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  phonePart: state.settings.phone ? ` · للتواصل: ${state.settings.phone}` : '',
+                });
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap gap-1.5">
+                      {templateMeta.map((tm) => (
+                        <button
+                          key={tm.key}
+                          type="button"
+                          onClick={() => setActiveTemplateKey(tm.key)}
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                            activeTemplateKey === tm.key
+                              ? 'bg-brand-600 text-white border-brand-600'
+                              : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {tm.label}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      rows={4}
+                      value={currentValue}
+                      onChange={(e) => updateMessaging({ [activeMeta.key]: e.target.value })}
+                      className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs leading-relaxed"
+                      placeholder="اكتب صيغة الرسالة كما تريد أن تصل للعميل..."
+                    />
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[10.5px] text-slate-500 ml-1">إدراج متغير:</span>
+                      {vars.map(([token, label]) => (
+                        <button
+                          key={token}
+                          type="button"
+                          onClick={() => updateMessaging({ [activeMeta.key]: `${currentValue}${currentValue && !currentValue.endsWith(' ') && !currentValue.endsWith('\n') ? ' ' : ''}${token}` })}
+                          className="erp-btn h-6 px-2 text-[10.5px] font-semibold cursor-pointer"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => updateMessaging({ [activeMeta.key]: activeMeta.defaultText })}
+                        className="text-[10.5px] text-slate-500 hover:text-red-600 mr-auto cursor-pointer underline"
                       >
-                        <label className="flex items-center gap-2 cursor-pointer font-medium">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(currentBlocks.enabled[key])}
-                            onChange={() => toggleBlock(key)}
-                            className="rounded border-slate-300"
-                          />
-                          <span>{MESSAGE_BLOCK_LABELS[key]}</span>
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => moveBlock(idx, -1)}
-                            disabled={idx === 0}
-                            className="px-1.5 py-0.5 border border-slate-300 dark:border-slate-700 rounded disabled:opacity-30 cursor-pointer"
-                            title="تحريك للأعلى"
-                          >
-                            ↑
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => moveBlock(idx, 1)}
-                            disabled={idx === currentBlocks.order.length - 1}
-                            className="px-1.5 py-0.5 border border-slate-300 dark:border-slate-700 rounded disabled:opacity-30 cursor-pointer"
-                            title="تحريك للأسفل"
-                          >
-                            ↓
-                          </button>
+                        استعادة الافتراضي
+                      </button>
+                    </div>
+                    <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 whitespace-pre-line leading-relaxed text-[11px]">
+                      <div className="font-bold text-emerald-800 dark:text-emerald-300 mb-1">معاينة حية للرسالة:</div>
+                      {previewCustom || 'اكتب نصاً لإظهار المعاينة.'}
+                    </div>
+                  </div>
+                );
+              })()
+            ) : (
+              (() => {
+                const currentBlocks = resolveMessagingBlocks(messaging.receiptBlocks || messaging.blocks, 'receipt');
+                const toggleBlock = (key: MessageBlockKey) => {
+                  const next = {
+                    order: currentBlocks.order,
+                    enabled: { ...currentBlocks.enabled, [key]: !currentBlocks.enabled[key] },
+                  };
+                  updateMessaging({ receiptBlocks: next, blocks: next });
+                };
+                const moveBlock = (idx: number, dir: -1 | 1) => {
+                  const nextOrder = [...currentBlocks.order];
+                  const swapIdx = idx + dir;
+                  if (swapIdx < 0 || swapIdx >= nextOrder.length) return;
+                  [nextOrder[idx], nextOrder[swapIdx]] = [nextOrder[swapIdx], nextOrder[idx]];
+                  const next = { order: nextOrder, enabled: currentBlocks.enabled };
+                  updateMessaging({ receiptBlocks: next, blocks: next });
+                };
+                const previewText = buildVisualBlockMessage({
+                  blocks: currentBlocks,
+                  kind: 'receipt',
+                  headerTitle: 'إشعار استلام دفعة',
+                  values: {
+                    customerName: 'عميل تجريبي',
+                    docNo: 'RV-01-2026-00012',
+                    date: todayIso,
+                    amount: `50,000 ${state.settings.currencySymbol}`,
+                    previousBalance: `150,000 ${state.settings.currencySymbol} (عليكم)`,
+                    newBalance: `100,000 ${state.settings.currencySymbol} (عليكم)`,
+                    notes: 'دفعة من الحساب',
+                    company: state.settings.companyName,
+                    phone: state.settings.phone || '770000000',
+                  },
+                });
+                return (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {currentBlocks.order.map((key, idx) => (
+                        <div
+                          key={key}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                        >
+                          <label className="flex items-center gap-2 cursor-pointer font-medium">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(currentBlocks.enabled[key])}
+                              onChange={() => toggleBlock(key)}
+                              className="rounded border-slate-300"
+                            />
+                            <span>{MESSAGE_BLOCK_LABELS[key]}</span>
+                          </label>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => moveBlock(idx, -1)}
+                              disabled={idx === 0}
+                              className="px-1.5 py-0.5 border border-slate-300 dark:border-slate-700 rounded disabled:opacity-30 cursor-pointer"
+                              title="تحريك للأعلى"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveBlock(idx, 1)}
+                              disabled={idx === currentBlocks.order.length - 1}
+                              className="px-1.5 py-0.5 border border-slate-300 dark:border-slate-700 rounded disabled:opacity-30 cursor-pointer"
+                              title="تحريك للأسفل"
+                            >
+                              ↓
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 whitespace-pre-line leading-relaxed text-[11px]">
-                    <div className="font-bold text-emerald-800 dark:text-emerald-300 mb-1">معاينة حية للرسالة:</div>
-                    {previewText || 'اختر عنصراً واحداً على الأقل لإظهار المعاينة.'}
-                  </div>
-                </>
-              );
-            })()}
+                      ))}
+                    </div>
+                    <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 whitespace-pre-line leading-relaxed text-[11px]">
+                      <div className="font-bold text-emerald-800 dark:text-emerald-300 mb-1">معاينة حية للرسالة:</div>
+                      {previewText || 'اختر عنصراً واحداً على الأقل لإظهار المعاينة.'}
+                    </div>
+                  </>
+                );
+              })()
+            )}
           </div>
 
           {/* Sent Messages Log */}
@@ -1006,6 +1177,129 @@ export function SettingsView() {
             </div>
           </div>
 
+          {/* Theme Color Picker — Stronger vivid palettes selectable by subscriber */}
+          <div
+            data-testid="settings-theme-color-picker"
+            className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2"
+          >
+            <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+              <Palette className="w-4 h-4 text-brand-600" />
+              <span>ألوان النظام (اختر اللون الذي يناسب هويتك)</span>
+            </label>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {THEME_COLOR_PRESETS.map((preset) => {
+                const active = (s.themeColor || 'navy') === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`theme-color-${preset.id}`}
+                    onClick={() => updateSettings({ themeColor: preset.id as ThemeColorPreset })}
+                    className={`p-2.5 rounded-xl border text-right flex items-center gap-2.5 cursor-pointer transition-all ${
+                      active
+                        ? 'border-2 border-brand-600 bg-brand-50 dark:bg-slate-800 shadow-xs'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:border-slate-400'
+                    }`}
+                  >
+                    <span
+                      className="w-7 h-7 rounded-lg shrink-0 flex items-center justify-center shadow-xs"
+                      style={{ backgroundColor: preset.swatch }}
+                    >
+                      {active && <Check className="w-4 h-4 text-white" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[11px] font-bold text-slate-900 dark:text-slate-100 truncate">
+                        {preset.label}
+                      </span>
+                      <span className="block text-[9.5px] text-slate-500 dark:text-slate-400 truncate">
+                        {preset.description}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Device ID & Timed Cloud Sync Grant Activation */}
+          {currentUser.role === 'admin' && (() => {
+            const devFp = getDeviceFingerprint();
+            const syncStatus = isCloudSyncAllowedForSubscriber({
+              subscriptionMode: s.subscriptionMode,
+              cloudSyncGrant: s.cloudSyncGrant,
+              currentDeviceFingerprint: devFp,
+              todayIso,
+              lastSeenEpochDay: loadLastSeenEpochDay(),
+            });
+            return (
+              <div
+                data-testid="settings-cloud-sync-grant-box"
+                className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 text-brand-600" />
+                    <span>تفعيل المزامنة السحابية برمز المطور</span>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded font-bold text-[10.5px] ${
+                      syncStatus.allowed
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    }`}
+                  >
+                    {syncStatus.allowed ? `مفعّلة حتى ${syncStatus.expiresAt}` : 'متوقفة افتراضياً'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {syncStatus.reason}
+                </p>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold text-slate-500">معرّف جهازك</div>
+                    <code dir="ltr" className="font-mono font-bold text-[11px] text-brand-700 dark:text-brand-200 break-all">
+                      {devFp}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(devFp).catch(() => {});
+                      setCopiedDeviceId(true);
+                      window.setTimeout(() => setCopiedDeviceId(false), 1800);
+                    }}
+                    className="h-8 px-2.5 rounded-md bg-brand-600 hover:bg-brand-700 text-white font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    {copiedDeviceId ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedDeviceId ? 'تم النسخ' : 'نسخ'}</span>
+                  </button>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    dir="ltr"
+                    data-testid="settings-sync-grant-input"
+                    value={syncGrantInput}
+                    onChange={(e) => setSyncGrantInput(e.target.value)}
+                    placeholder="SYN-XXXXX-XXXXX-XXXXX-XXXXX"
+                    className="flex-1 min-w-0 h-9 px-3 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    data-testid="settings-sync-grant-activate-btn"
+                    onClick={() => {
+                      const res = activateCloudSyncGrant(syncGrantInput);
+                      if (res.ok) setSyncGrantInput('');
+                    }}
+                    className="h-9 px-3 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    تفعيل المزامنة
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
             <ToggleRow
               label="إظهار شريط الأخبار والتنبيهات العلوي"
@@ -1025,60 +1319,203 @@ export function SettingsView() {
               checked={s.showQuickMenuOnHome}
               onChange={(v) => updateSettings({ showQuickMenuOnHome: v })}
             />
+            <ToggleRow
+              label="إظهار شعار الشركة في شاشات العمل اليومية"
+              hint="مُغلق افتراضياً للحفاظ على نظافة الشاشات — يظهر الشعار تلقائياً في وسط أعلى الفواتير والتقارير المطبوعة وPDF."
+              checked={Boolean(s.showLogoOnScreen)}
+              onChange={(v) => updateSettings({ showLogoOnScreen: v })}
+            />
+            <ToggleRow
+              label="الطباعة التلقائية بعد حفظ الفاتورة"
+              hint="يفتح نافذة المعاينة والطباعة تلقائياً فور حفظ أي فاتورة مبيعات أو مشتريات."
+              checked={Boolean(s.autoPrintAfterSave)}
+              onChange={(v) => updateSettings({ autoPrintAfterSave: v })}
+            />
           </div>
+
+          {/* Security Lock Timeout & Print Defaults */}
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-medium mb-1.5 inline-flex items-center gap-1">
+                <Lock className="w-3.5 h-3.5 text-brand-600 dark:text-emerald-400" />
+                <span>مهلة القفل التلقائي عند الخمول / الخلفية</span>
+              </label>
+              <select
+                aria-label="مهلة القفل التلقائي"
+                value={typeof s.autoLockTimeoutMinutes === 'number' ? s.autoLockTimeoutMinutes : 5}
+                onChange={(e) =>
+                  updateSettings({
+                    autoLockTimeoutMinutes: Number(e.target.value) as 0 | 1 | 5 | 15 | 30,
+                  })
+                }
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-semibold"
+              >
+                <option value={0}>فوري عند الخروج للخلفية</option>
+                <option value={1}>دقيقة واحدة</option>
+                <option value={5}>5 دقائق (موصى به)</option>
+                <option value={15}>15 دقيقة</option>
+                <option value={30}>30 دقيقة</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1.5">مقاس الطباعة الافتراضي</label>
+              <select
+                aria-label="مقاس الطباعة الافتراضي"
+                value={s.defaultPrintPaper || 'a4'}
+                onChange={(e) =>
+                  updateSettings({
+                    defaultPrintPaper: e.target.value as 'a4' | 'a5' | 'thermal80' | 'thermal58',
+                  })
+                }
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-semibold"
+              >
+                <option value="a4">A4 قياسي</option>
+                <option value="a5">A5 نصفي</option>
+                <option value="thermal80">حراري 80mm</option>
+                <option value="thermal58">حراري 58mm</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium mb-1.5">حجم خط الطباعة</label>
+              <select
+                aria-label="حجم خط الطباعة"
+                value={s.printFontScale || 'md'}
+                onChange={(e) =>
+                  updateSettings({ printFontScale: e.target.value as 'sm' | 'md' | 'lg' })
+                }
+                className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-semibold"
+              >
+                <option value="sm">صغير (كثيف)</option>
+                <option value="md">متوسط (متوازن)</option>
+                <option value="lg">كبير (واضح)</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Protected Database Reset Zone — Admin/Owner ONLY */}
+          {currentUser.role === 'admin' && (
+            <div className="pt-4 border-t border-red-200 dark:border-red-900/60">
+              <div className="p-3.5 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-300 dark:border-red-900 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="font-bold text-red-800 dark:text-red-300 inline-flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4" />
+                    <span>منطقة حسّاسة — تصفير قاعدة البيانات (للمدير العام فقط)</span>
+                  </div>
+                  <p className="text-[11px] text-red-700/90 dark:text-red-300/80">
+                    محصورة في الإعدادات فقط ولا تُنفّذ أبداً بضغطة واحدة؛ تتطلب إدخال كلمة مرور قاعدة البيانات وحفظ لقطة أمان مسبقة.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-reset-db-btn"
+                  onClick={() => {
+                    setResetPassword('');
+                    setResetError('');
+                    setResetModalOpen(true);
+                  }}
+                  className="h-9 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>تصفير قاعدة البيانات</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {resetModalOpen && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="تأكيد تصفير قاعدة البيانات"
+              className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3"
+            >
+              <div className="bg-white dark:bg-slate-900 border-2 border-red-500 rounded-xl shadow-2xl w-full max-w-md p-5 space-y-4 text-xs">
+                <div className="flex items-start gap-2.5 text-red-700 dark:text-red-300">
+                  <ShieldAlert className="w-6 h-6 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-extrabold">تحذير خطير: سيتم مسح جميع البيانات!</h3>
+                    <p className="mt-1 leading-relaxed text-[11.5px]">
+                      سيؤدي التصفير إلى مسح كافة الفواتير والسندات والأصناف والعملاء والحركات المحلية بعد أخذ لقطة أمان تلقائية.
+                      للمتابعة أدخل كلمة مرور قاعدة البيانات الصحيحة:
+                    </p>
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-bold mb-1 text-slate-700 dark:text-slate-200">
+                    كلمة مرور قاعدة البيانات
+                  </label>
+                  <input
+                    type="password"
+                    value={resetPassword}
+                    onChange={(e) => {
+                      setResetPassword(e.target.value);
+                      setResetError('');
+                    }}
+                    placeholder="أدخل كلمة مرور قاعدة البيانات..."
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                  {resetError && (
+                    <div className="mt-1.5 text-red-600 dark:text-red-400 font-semibold">
+                      {resetError}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setResetModalOpen(false)}
+                    className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={async () => {
+                      if (!resetPassword.trim()) {
+                        setResetError('يرجى إدخال كلمة مرور قاعدة البيانات.');
+                        return;
+                      }
+                      setResetBusy(true);
+                      try {
+                        const env = loadSavedDbKeyEscrowEnvelope();
+                        if (env) {
+                          const ok = await unwrapDbKeyWithPassphrase(env, resetPassword.trim());
+                          if (!ok) {
+                            setResetError('كلمة مرور قاعدة البيانات غير صحيحة.');
+                            return;
+                          }
+                        } else if (
+                          currentUser.password &&
+                          resetPassword.trim() !== currentUser.password
+                        ) {
+                          setResetError('كلمة المرور غير مطابقة لكلمة مرور المدير.');
+                          return;
+                        }
+                        await saveSafetySnapshot(state, 'لقطة أمان تلقائية قبل التصفير من الإعدادات');
+                        resetDemoData();
+                        setResetModalOpen(false);
+                        pushToast('success', 'تم أخذ لقطة أمان وتصفير قاعدة البيانات المحلية بنجاح.');
+                      } catch {
+                        setResetError('تعذّر التحقق من كلمة مرور قاعدة البيانات.');
+                      } finally {
+                        setResetBusy(false);
+                      }
+                    }}
+                    className="h-9 px-4 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {resetBusy ? 'جارٍ التحقق...' : 'تأكيد التصفير النهائي'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {/* Smart Numbering Studio */}
       {tab === 'numbering' && <NumberingStudioPanel />}
 
-      {/* 7. SRS Summary Reference */}
-      {tab === 'srs' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 max-w-4xl space-y-4 text-xs leading-relaxed">
-          <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-            <div className="flex items-center gap-2">
-              <FileText className="w-4 h-4 text-brand-600 dark:text-emerald-400" />
-              <h2 className="text-sm font-display font-bold">
-                وثيقة المتطلبات الشاملة — نظام إدارة مكاتب المبيدات متعدد الفروع
-              </h2>
-            </div>
-            <div className="flex items-center gap-2 no-print">
-              <button
-                type="button"
-                data-testid="settings-open-visual-manual-btn"
-                onClick={() => setManualOpen(true)}
-                className="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>فتح الدليل المرئي التفاعلي</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
-              >
-                طباعة الوثيقة
-              </button>
-            </div>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {[
-              ['1. الفروع والعزل الكامل', 'عزل تلقائي لبيانات كل فرع مع قاعدة بيانات موحّدة لمدير النظام وإشعارات شفافية (قبل ← بعد) عند أي تعديل إداري.'],
-              ['2. الصلاحيات التفصيلية', '19 صلاحية دقيقة لكل مستخدم (الإدارة والتعديل والحذف وتعديل الأسعار وحذف سطور الفاتورة والمخازن والأصناف والدوام والنسخ الاحتياطي والتقارير).'],
-              ['3. شجرة الحسابات والأرصدة الافتتاحية', 'شجرة حسابات متكاملة (أصول، صناديق، خصوم، حقوق ملكية، إيرادات، مصروفات) مع أرصدة افتتاحية للعملاء والبضائع.'],
-              ['4. المناطق وتقارير الخرائط PDF', 'تسجيل المناطق (مثل خداشة)، ربط العملاء بها، تقارير شاملة / موقفين / متأخرين، وتقرير PDF بالخارطة متعدد اللوحات.'],
-              ['5. التنبيهات وجدولة واتساب المالك', 'تنبيه فوري لعجز الصندوق وعدم التصفير اليومي/الشهري مع انتقال مباشر لسجل صندوق الفرع وأوقات مبرمجة يدوياً.'],
-              ['6. الرسائل النصية والفواتير المعتمدة', 'إرسال SMS وواتساب مباشر أو يدوي، وترويسة فاتورة رسمية بالشعار والاسم والهاتف والرقم الضريبي والختم.'],
-            ].map(([title, desc]) => (
-              <div key={title} className="p-3.5 border border-slate-200 dark:border-slate-800 rounded-lg">
-                <div className="font-semibold text-slate-900 dark:text-slate-100 mb-1">{title}</div>
-                <p className="text-slate-600 dark:text-slate-400">{desc}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      <VisualUserManualModal open={manualOpen} onClose={() => setManualOpen(false)} />
     </div>
   );
 }

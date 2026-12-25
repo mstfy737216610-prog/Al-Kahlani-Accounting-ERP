@@ -464,8 +464,13 @@ export function computeSystemAlerts(
     .sort((a, b) => b.overdueDays - a.overdueDays || b.overdueAmount - a.overdueAmount);
 
   const lowStockItems = items
+    .filter((item) => {
+      const meta = item as unknown as { isArchived?: boolean; deleted?: boolean; isDeletedAfterSync?: boolean };
+      if (meta.isArchived || meta.deleted || meta.isDeletedAfterSync) return false;
+      return Number(item.reorderLevel) > 0;
+    })
     .map((item) => ({ item, totalStock: getItemTotalStock(item) }))
-    .filter((entry) => entry.totalStock <= entry.item.reorderLevel)
+    .filter((entry) => entry.totalStock <= Number(entry.item.reorderLevel))
     .sort((a, b) => a.totalStock - b.totalStock);
 
   const pendingTransfersCount = state.stockTransfers.filter((t) => {

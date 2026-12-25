@@ -1165,8 +1165,8 @@ export function AttendancePanel() {
                           </td>
                           <td className="py-3 px-3 text-left num text-[11px] space-y-0.5 whitespace-nowrap">
                             {s.dailyExpenseAllowance > 0 && (
-                              <div className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                                مصروف حضور: +{formatMoney(s.earnedDailyAllowance, symbol)}
+                              <div className="text-slate-600 dark:text-slate-300 font-medium">
+                                سقف خرج (منفصل): {formatMoney(s.earnedDailyAllowance, symbol)}
                               </div>
                             )}
                             {s.delayPenaltyAmount > 0 && (

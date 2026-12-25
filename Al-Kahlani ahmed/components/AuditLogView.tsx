@@ -18,13 +18,22 @@ import { verifyAuditHashChain } from '../utils/alertsOversightEngine';
 import { getRoleLabel } from '../utils/rules';
 import { hasBranchPermission } from '../utils/rbacNumbering';
 
+import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
+import {
+  isDateInRange,
+  resolveDateRangePreset,
+  type DateRangePreset,
+} from '../utils/dateFilterHelpers';
+import { formatMoney } from '../utils/rules';
+
 type AuditFilterTab =
   | 'all'
   | 'updates'
   | 'deletes'
   | 'overrides'
   | 'login_failed'
-  | 'admin_fingerprints';
+  | 'admin_fingerprints'
+  | 'customer_oversight';
 
 const ACTION_LABELS: Record<AuditAction, string> = {
   create: 'إضافة',
@@ -59,6 +68,7 @@ export function AuditLogView() {
     state,
     currentUser,
     activeBranchId,
+    todayIso,
     jumpToRecord,
     acknowledgeAdminOverride,
   } = useStore();
@@ -68,47 +78,62 @@ export function AuditLogView() {
   const [branchFilter, setBranchFilter] = useState<string>(
     activeBranchId !== 'all' ? activeBranchId : 'all'
   );
+  const [dateRange, setDateRange] = useState(() =>
+    resolveDateRangePreset('all', todayIso || new Date().toISOString().slice(0, 10))
+  );
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
   const [pageSize, setPageSize] = useState<number>(30);
 
-  if (!currentUser) return null;
-
-  const isAdmin = currentUser.role === 'admin';
-  const canViewAudit =
-    isAdmin ||
-    Boolean(currentUser.permissions?.canViewAuditLogs) ||
-    hasBranchPermission(currentUser, currentUser.branchId, 'canViewBranchAuditLog');
-
-  if (!canViewAudit) {
-    return (
-      <div className="bg-white dark:bg-slate-900 border border-[#84a5cc] dark:border-slate-700 rounded-[3px] p-8 text-center space-y-2 text-xs">
-        <Lock className="w-8 h-8 text-red-600 mx-auto" />
-        <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-          وصول محصور — سجل الرقابة والتحقق
-        </h2>
-        <p className="text-slate-500">
-          لا تملك صلاحية استعراض سجل الرقابة والتدقيق. راجع مدير النظام لتفعيل صلاحية «عرض سجل التدقيق».
-        </p>
-      </div>
-    );
-  }
+  const isAdmin = currentUser?.role === 'admin';
+  const canViewAudit = currentUser
+    ? isAdmin ||
+      Boolean(currentUser.permissions?.canViewAuditLogs) ||
+      hasBranchPermission(currentUser, currentUser.branchId, 'canViewBranchAuditLog')
+    : false;
 
   const accessibleLogs = useMemo(() => {
+    if (!currentUser) return [];
     const baseLogs = state.auditLogs || [];
     if (isAdmin) return baseLogs;
     return baseLogs.filter((entry) => entry.branchId === currentUser.branchId);
-  }, [state.auditLogs, isAdmin, currentUser.branchId]);
+  }, [state.auditLogs, isAdmin, currentUser]);
 
   const chainResult = useMemo(
     () => verifyAuditHashChain(accessibleLogs),
     [accessibleLogs]
   );
 
-  const effectiveBranchFilter = isAdmin ? branchFilter : currentUser.branchId;
+  const effectiveBranchFilter = isAdmin ? branchFilter : currentUser?.branchId || '';
+
+  // Independent Customer Oversight list (NEVER filtered by single day date — shows all suspended/over-limit/high-debt customers)
+  const customerOversightRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (state.customers || []).filter((c) => {
+      if (effectiveBranchFilter !== 'all' && c.branchId !== effectiveBranchFilter) return false;
+      const isSuspended = Boolean(c.isSuspended);
+      const isOverLimit = Number(c.creditLimit) > 0 && Number(c.balance) > Number(c.creditLimit);
+      const hasAlertFlag = isSuspended || isOverLimit || Number(c.balance) > 0;
+      if (!hasAlertFlag) return false;
+      if (q) {
+        const hay = `${c.name} ${c.code || ''} ${c.phone || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }).sort((a, b) => {
+      const aSusp = a.isSuspended ? 1 : 0;
+      const bSusp = b.isSuspended ? 1 : 0;
+      if (aSusp !== bSusp) return bSusp - aSusp;
+      return (Number(b.balance) || 0) - (Number(a.balance) || 0);
+    });
+  }, [state.customers, effectiveBranchFilter, search]);
 
   const scopedLogs = useMemo(() => {
+    if (tab === 'customer_oversight') return [];
     return accessibleLogs.filter((entry) => {
       if (effectiveBranchFilter !== 'all' && entry.branchId !== effectiveBranchFilter) {
+        return false;
+      }
+      if (!isDateInRange(entry.timestamp, dateRange.fromDate, dateRange.toDate)) {
         return false;
       }
       if (tab === 'updates' && entry.action !== 'update') return false;
@@ -126,7 +151,7 @@ export function AuditLogView() {
       }
       return true;
     });
-  }, [accessibleLogs, effectiveBranchFilter, tab, search]);
+  }, [accessibleLogs, effectiveBranchFilter, tab, search, dateRange.fromDate, dateRange.toDate]);
 
   const counts = useMemo(() => {
     return {
@@ -198,7 +223,24 @@ export function AuditLogView() {
     { id: 'overrides', label: 'تجاوز الحدود', count: counts.overrides },
     { id: 'login_failed', label: 'الدخول الفاشل', count: counts.login_failed },
     { id: 'admin_fingerprints', label: 'بصمات الأدمن', count: counts.admin_fingerprints },
+    { id: 'customer_oversight', label: 'رقابة العملاء (مستقلة)', count: customerOversightRows.length },
   ];
+
+  if (!currentUser) return null;
+
+  if (!canViewAudit) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-8 text-center space-y-2 text-xs">
+        <Lock className="w-8 h-8 text-red-600 mx-auto" />
+        <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+          وصول محصور — سجل الرقابة والتحقق
+        </h2>
+        <p className="text-slate-500">
+          لا تملك صلاحية استعراض سجل الرقابة والتدقيق. راجع مدير النظام لتفعيل صلاحية «عرض سجل التدقيق».
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-2.5 text-xs" data-testid="audit-log-view">
@@ -306,7 +348,98 @@ export function AuditLogView() {
           </div>
         </div>
 
-        {/* Main Split: Compact Dense Table + Before/After Diff Inspector */}
+        {/* Date Filter Bar (hidden in Customer Oversight tab since customer status/debt is timeless) */}
+        {tab !== 'customer_oversight' && (
+          <div className="px-2.5 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60">
+            <SmartDateRangeBar
+              preset={dateRange.preset as DateRangePreset}
+              fromDate={dateRange.fromDate}
+              toDate={dateRange.toDate}
+              todayIso={todayIso || new Date().toISOString().slice(0, 10)}
+              onChange={(next) => setDateRange(next)}
+              compact
+            />
+          </div>
+        )}
+
+        {/* Dedicated Customer Oversight Table (Completely separated from daily user logs) */}
+        {tab === 'customer_oversight' ? (
+          <div className="overflow-x-auto max-h-[540px] overflow-y-auto" data-testid="customer-oversight-panel">
+            <div className="px-3 py-2 bg-amber-50/70 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-900 text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+              قائمة رقابة العملاء المستقلة — تشمل الموقوفين وتجاوز سقف الائتمان والذمم المفتوحة بغض النظر عن تاريخ اليوم.
+            </div>
+            {customerOversightRows.length === 0 ? (
+              <div className="p-8 text-center text-slate-500">
+                لا توجد حالات عملاء تتطلب رقابة حالياً ضمن هذا النطاق.
+              </div>
+            ) : (
+              <table className="w-full text-[11.5px]">
+                <thead className="sticky top-0 z-10">
+                  <tr>
+                    <th className="py-1.5 px-2 text-right">العميل</th>
+                    <th className="py-1.5 px-2 text-right">الفرع</th>
+                    <th className="py-1.5 px-2 text-center">الحالة</th>
+                    <th className="py-1.5 px-2 text-left">الرصيد</th>
+                    <th className="py-1.5 px-2 text-left">سقف الائتمان</th>
+                    <th className="py-1.5 px-2 text-center">إجراء</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {customerOversightRows.map((c) => {
+                    const overLimit = Number(c.creditLimit) > 0 && Number(c.balance) > Number(c.creditLimit);
+                    return (
+                      <tr key={c.id}>
+                        <td className="py-1.5 px-2">
+                          <div className="font-bold">{c.name}</div>
+                          <div className="text-[10px] text-slate-500 font-mono">{c.phone || c.code || '—'}</div>
+                        </td>
+                        <td className="py-1.5 px-2 text-[11px]">{getBranchName(c.branchId)}</td>
+                        <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                          {c.isSuspended ? (
+                            <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-800 border border-red-300 text-[10px] font-bold">
+                              موقوف
+                            </span>
+                          ) : overLimit ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                              تجاوز سقف
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-bold">
+                              ذمة مفتوحة
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2 text-left font-mono font-bold text-red-700 dark:text-red-400">
+                          {formatMoney(c.balance || 0, state.settings.currencySymbol)}
+                        </td>
+                        <td className="py-1.5 px-2 text-left font-mono">
+                          {c.creditLimit ? formatMoney(c.creditLimit, state.settings.currencySymbol) : '—'}
+                        </td>
+                        <td className="py-1.5 px-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              jumpToRecord({
+                                nav: 'parties',
+                                tab: 'customers',
+                                recordId: c.id,
+                                branchId: c.branchId,
+                              })
+                            }
+                            className="erp-btn px-2 py-0.5 text-[10.5px] font-bold cursor-pointer"
+                          >
+                            فتح الحساب
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        ) : (
+        /* Main Split: Compact Dense Table + Before/After Diff Inspector */
         <div className="grid grid-cols-1 xl:grid-cols-12">
           <div className="xl:col-span-8 border-l border-[#c6d8ec] dark:border-slate-800 overflow-x-auto max-h-[540px] overflow-y-auto">
             {visibleRows.length === 0 ? (
@@ -527,6 +660,7 @@ export function AuditLogView() {
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

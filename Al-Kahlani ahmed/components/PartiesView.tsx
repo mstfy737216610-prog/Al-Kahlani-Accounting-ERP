@@ -5,6 +5,8 @@ import {
   Ban,
   BookOpenCheck,
   FileSpreadsheet,
+  FileText,
+  MessageCircle,
   MessageSquare,
   Pencil,
   Phone,
@@ -43,6 +45,7 @@ import {
 import { ExcelImportModal, type ExcelImportKind } from './ExcelImportModal';
 import { PartyName } from './ui/PartyName';
 import { AutocompleteSelect } from './ui/AutocompleteSelect';
+import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 import { CustomerFollowUpModal } from './CustomerFollowUpModal';
 
 export function PartiesView() {
@@ -50,6 +53,8 @@ export function PartiesView() {
     state,
     currentUser,
     activeBranchId,
+    setActiveBranchId,
+    setActiveNav,
     workingBranchId,
     todayIso,
     deepLink,
@@ -64,6 +69,7 @@ export function PartiesView() {
     saveCustomerGroup,
     deleteCustomerGroup,
     quickSetCustomerRegion,
+    jumpToRecord,
     pushToast,
   } = useStore();
 
@@ -75,7 +81,8 @@ export function PartiesView() {
   const [filterLedgerBook, setFilterLedgerBook] = useState('all');
   const [filterOverdueOnly, setFilterOverdueOnly] = useState(false);
   const [filterSuspendedOnly, setFilterSuspendedOnly] = useState(false);
-  const [customerSort, setCustomerSort] = useState<'name_asc' | 'balance_desc' | 'balance_asc' | 'code_asc' | 'last_payment'>('name_asc');
+  const [customerSort, setCustomerSort] = useState<'name_asc' | 'balance_desc' | 'balance_asc' | 'code_asc' | 'last_payment' | 'newest_movement'>('name_asc');
+  const [groupByMode, setGroupByMode] = useState<'group' | 'region' | 'branch' | 'none'>('group');
   const [supplierSort, setSupplierSort] = useState<'name_asc' | 'balance_desc' | 'balance_asc' | 'code_asc'>('name_asc');
   const [reportMode, setReportMode] = useState<'summary' | 'detailed' | 'by_book' | 'stopped'>('summary');
   const [reportPartyType, setReportPartyType] = useState<'customers' | 'suppliers'>('customers');
@@ -88,7 +95,7 @@ export function PartiesView() {
   const [cusPhone, setCusPhone] = useState('');
   const [cusRegionId, setCusRegionId] = useState('');
   const [cusGroupId, setCusGroupId] = useState('');
-  const [cusOpening, setCusOpening] = useState('0');
+  const [cusOpening, setCusOpening] = useState('');
   const [cusOrigin, setCusOrigin] = useState<AccountOrigin>('new_account');
   const [cusLedgerRef, setCusLedgerRef] = useState('');
   const [cusLedgerBookName, setCusLedgerBookName] = useState('');
@@ -118,7 +125,7 @@ export function PartiesView() {
   const [supName, setSupName] = useState('');
   const [supPhone, setSupPhone] = useState('');
   const [supCity, setSupCity] = useState('');
-  const [supOpening, setSupOpening] = useState('0');
+  const [supOpening, setSupOpening] = useState('');
   const [supOrigin, setSupOrigin] = useState<AccountOrigin>('new_account');
   const [supLedgerRef, setSupLedgerRef] = useState('');
 
@@ -238,6 +245,21 @@ export function PartiesView() {
           (c.ledgerBookName || '').toLowerCase().includes(q)
         );
       });
+    const latestMoveByCust = new Map<string, string>();
+    if (customerSort === 'newest_movement') {
+      for (const inv of state.invoices) {
+        if (inv.type === 'sale' || inv.type === 'sale_return') {
+          const prev = latestMoveByCust.get(inv.partyId) || '';
+          if (inv.date > prev) latestMoveByCust.set(inv.partyId, inv.date);
+        }
+      }
+      for (const v of state.vouchers) {
+        if (v.partyId) {
+          const prev = latestMoveByCust.get(v.partyId) || '';
+          if (v.date > prev) latestMoveByCust.set(v.partyId, v.date);
+        }
+      }
+    }
     return [...list].sort((a, b) => {
       switch (customerSort) {
         case 'balance_desc':
@@ -248,6 +270,8 @@ export function PartiesView() {
           return (a.code || '').localeCompare(b.code || '', 'ar');
         case 'last_payment':
           return (a.lastPaymentDate || '').localeCompare(b.lastPaymentDate || '');
+        case 'newest_movement':
+          return (latestMoveByCust.get(b.id) || '').localeCompare(latestMoveByCust.get(a.id) || '');
         case 'name_asc':
         default:
           return (a.name || '').localeCompare(b.name || '', 'ar');
@@ -277,6 +301,67 @@ export function PartiesView() {
     () => scopedCustomers.slice((custPage - 1) * PAGE_SIZE, custPage * PAGE_SIZE),
     [scopedCustomers, custPage]
   );
+
+  const filteredCustomersTotalDebt = useMemo(
+    () => scopedCustomers.reduce((s, c) => s + (Number(c.balance) || 0), 0),
+    [scopedCustomers]
+  );
+
+  const groupDebtSubtotals = useMemo(() => {
+    if (groupByMode === 'none') return [];
+    const map = new Map<string, { label: string; count: number; total: number }>();
+    for (const c of scopedCustomers) {
+      const keyLabel =
+        groupByMode === 'region'
+          ? state.regions.find((r) => r.id === c.regionId)?.name || 'بدون منطقة'
+          : groupByMode === 'branch'
+            ? state.branches.find((b) => b.id === c.branchId)?.name || 'بدون فرع'
+            : state.customerGroups.find((g) => g.id === c.groupId)?.name || 'بدون مجموعة';
+      const entry = map.get(keyLabel) || { label: keyLabel, count: 0, total: 0 };
+      entry.count += 1;
+      entry.total += Number(c.balance) || 0;
+      map.set(keyLabel, entry);
+    }
+    return Array.from(map.values()).sort((a, b) => b.total - a.total);
+  }, [scopedCustomers, groupByMode, state.customerGroups, state.regions, state.branches]);
+
+  const customerMovementTotalsById = useMemo(() => {
+    const map = new Map<string, { debit: number; credit: number }>();
+    for (const inv of state.invoices) {
+      if (inv.status === 'cancelled' || inv.status === 'void' || inv.status === 'draft') continue;
+      if (inv.paymentMethod !== 'credit') continue;
+      const cur = map.get(inv.partyId) || { debit: 0, credit: 0 };
+      if (inv.type === 'sale') cur.debit += Number(inv.netTotal || 0);
+      else if (inv.type === 'sale_return') cur.credit += Number(inv.netTotal || 0);
+      map.set(inv.partyId, cur);
+    }
+    for (const v of state.vouchers) {
+      if (v.status === 'cancelled' || v.status === 'void' || v.status === 'draft') continue;
+      if (!v.partyId) continue;
+      const cur = map.get(v.partyId) || { debit: 0, credit: 0 };
+      if (v.type === 'receipt_customer') cur.credit += Number(v.amount || 0);
+      else if (v.type === 'payment_customer') cur.debit += Number(v.amount || 0);
+      map.set(v.partyId, cur);
+    }
+    return map;
+  }, [state.invoices, state.vouchers]);
+
+  const directoryFooterTotals = useMemo(() => {
+    let opening = 0;
+    let debit = 0;
+    let credit = 0;
+    let balance = 0;
+    for (const c of scopedCustomers) {
+      opening += Number(c.openingBalance || 0);
+      const mv = customerMovementTotalsById.get(c.id);
+      if (mv) {
+        debit += mv.debit;
+        credit += mv.credit;
+      }
+      balance += Number(c.balance || 0);
+    }
+    return { opening, debit, credit, balance };
+  }, [scopedCustomers, customerMovementTotalsById]);
 
   const overdueCustomersCount = useMemo(() => {
     if (!currentUser) return 0;
@@ -431,7 +516,7 @@ export function PartiesView() {
     setCusRegionId(workingRegions[0]?.id ?? '');
     setCusGroupId(firstGroupId);
     setCusOrigin('new_account');
-    setCusOpening('0');
+    setCusOpening('');
     setCusLedgerRef('');
     setCusLedgerBookName('');
     setCusLedgerPageNumber('');
@@ -510,7 +595,7 @@ export function PartiesView() {
     setSupPhone('');
     setSupCity('');
     setSupOrigin('new_account');
-    setSupOpening('0');
+    setSupOpening('');
     setSupLedgerRef('');
     setSupModal(true);
   };
@@ -564,21 +649,37 @@ export function PartiesView() {
   const printHeader = getBranchPrintHeader(workingBranch, state.settings, DEFAULT_BRAND_LOGO);
 
   return (
-    <div className="space-y-5 w-full max-w-full overflow-x-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-3 no-print">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg overflow-x-auto">
+    <div className="space-y-4 w-full max-w-full overflow-x-hidden">
+      <AdminBranchScopeBar
+        isAdmin={currentUser.role === 'admin'}
+        branches={state.branches}
+        value={currentUser.role === 'admin' ? activeBranchId : currentUser.branchId}
+        onChange={(bid) => setActiveBranchId(bid)}
+        sectionLabel="العملاء والموردين"
+        onOpenReports={() =>
+          jumpToRecord({
+            nav: 'reports',
+            tab: tab === 'suppliers' ? 'supplier_statement' : 'customer_statement',
+            branchId: currentUser.role === 'admin' ? activeBranchId : currentUser.branchId,
+          })
+        }
+        reportsLabel={tab === 'suppliers' ? 'كشف حساب مورد' : 'كشف حساب عميل'}
+        className="no-print"
+      />
+      <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-3 no-print">
+        <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg overflow-x-auto w-full sm:w-auto">
           {[
             { id: 'customers', label: `العملاء (${scopedCustomers.length})` },
             { id: 'suppliers', label: `الموردون (${scopedSuppliers.length})` },
             { id: 'regions', label: `المناطق (${scopedRegions.length})` },
-            { id: 'groups', label: `مجموعات العملاء (${scopedGroups.length})` },
-            { id: 'reports', label: 'تقارير العملاء والموردين' },
+            { id: 'groups', label: `المجموعات (${scopedGroups.length})` },
+            { id: 'reports', label: 'التقارير' },
           ].map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setTab(t.id as typeof tab)}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 text-[11px] sm:text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
                 tab === t.id
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
                   : 'text-slate-600 dark:text-slate-400'
@@ -590,48 +691,50 @@ export function PartiesView() {
         </div>
 
         {tab === 'customers' && (canAddCustomerInBranch || canImportExcel) && (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-nowrap w-full sm:w-auto justify-end">
             {canImportExcel && (
               <button
                 type="button"
                 onClick={() => setExcelImportKind('customers')}
-                className="erp-btn inline-flex items-center gap-1.5 h-9 px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="erp-btn inline-flex items-center gap-1 h-8 sm:h-9 px-2.5 sm:px-3 text-[11px] sm:text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
-                <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-                <span>استيراد عملاء Excel</span>
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                <span className="sm:hidden">استيراد Excel</span>
+                <span className="hidden sm:inline">استيراد عملاء Excel</span>
               </button>
             )}
             {canAddCustomerInBranch && (
               <button
                 type="button"
                 onClick={openNewCustomer}
-                className="erp-btn-save inline-flex items-center gap-1.5 h-9 px-4 text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="erp-btn-save inline-flex items-center gap-1 h-8 sm:h-9 px-3 sm:px-4 text-[11px] sm:text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-3.5 h-3.5" />
                 <span>إضافة عميل</span>
               </button>
             )}
           </div>
         )}
         {tab === 'suppliers' && (canCreateInBranch || canImportExcel) && (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-nowrap w-full sm:w-auto justify-end">
             {canImportExcel && (
               <button
                 type="button"
                 onClick={() => setExcelImportKind('suppliers')}
-                className="erp-btn inline-flex items-center gap-1.5 h-9 px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="erp-btn inline-flex items-center gap-1 h-8 sm:h-9 px-2.5 sm:px-3 text-[11px] sm:text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
-                <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-                <span>استيراد موردين Excel</span>
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                <span className="sm:hidden">استيراد Excel</span>
+                <span className="hidden sm:inline">استيراد موردين Excel</span>
               </button>
             )}
             {canCreateInBranch && (
               <button
                 type="button"
                 onClick={openNewSupplier}
-                className="erp-btn-save inline-flex items-center gap-1.5 h-9 px-4 text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="erp-btn-save inline-flex items-center gap-1 h-8 sm:h-9 px-3 sm:px-4 text-[11px] sm:text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-3.5 h-3.5" />
                 <span>إضافة مورد</span>
               </button>
             )}
@@ -722,6 +825,7 @@ export function PartiesView() {
                     { id: 'name_asc', label: 'ترتيب: الاسم (أ–ي)' },
                     { id: 'balance_desc', label: 'الرصيد: الأعلى مديونية' },
                     { id: 'balance_asc', label: 'الرصيد: الأقل أولاً' },
+                    { id: 'newest_movement', label: 'الأحدث حركة' },
                     { id: 'last_payment', label: 'الأقدم سداداً' },
                     { id: 'code_asc', label: 'ترتيب: الرقم التسلسلي' },
                   ]}
@@ -729,6 +833,17 @@ export function PartiesView() {
                   onChange={(val) => setCustomerSort((val || 'name_asc') as typeof customerSort)}
                 />
               </div>
+              <select
+                aria-label="تجميع العملاء"
+                value={groupByMode}
+                onChange={(e) => setGroupByMode(e.target.value as typeof groupByMode)}
+                className="h-9 px-2.5 text-xs font-semibold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
+              >
+                <option value="group">تجميع: المجموعة</option>
+                <option value="region">تجميع: المنطقة</option>
+                <option value="branch">تجميع: الفرع</option>
+                <option value="none">بدون تجميع</option>
+              </select>
               <input
                 type="search"
                 value={search}
@@ -739,64 +854,204 @@ export function PartiesView() {
             </div>
           </div>
 
-          {/* Mobile Card List (Customers) */}
-          <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800" data-testid="parties-customers-mobile-cards">
+          {/* Group Subtotals Ribbon */}
+          {groupDebtSubtotals.length > 0 && (
+            <div
+              data-testid="customers-group-subtotals"
+              className="px-3 sm:px-5 py-2 bg-slate-50/90 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 text-[11px]"
+            >
+              <span className="font-bold text-slate-600 dark:text-slate-300 shrink-0">
+                إجمالي المجموعات:
+              </span>
+              {groupDebtSubtotals.slice(0, 8).map((g) => (
+                <span
+                  key={g.label}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                >
+                  <span className="text-slate-700 dark:text-slate-200">{g.label}</span>
+                  <span className="text-slate-400">({g.count})</span>
+                  <span className="font-mono font-bold text-brand-700 dark:text-emerald-400 num">
+                    {formatMoney(g.total, symbol)}
+                  </span>
+                </span>
+              ))}
+              <span className="mr-auto font-bold text-slate-900 dark:text-white font-mono num">
+                الإجمالي ({scopedCustomers.length}): {formatMoney(filteredCustomersTotalDebt, symbol)}
+              </span>
+            </div>
+          )}
+
+          {/* Mobile Card List (Customers — Compact Navy/White ERP Cards with Call/WhatsApp/SMS + 4-Col Balance Strip) */}
+          <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800 bg-[#f2f6fb] dark:bg-slate-950/60" data-testid="parties-customers-mobile-cards">
             {pagedCustomers.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-400">لا يوجد عملاء مطابقون.</div>
             ) : (
-              pagedCustomers.map((c) => {
+              pagedCustomers.map((c, idx) => {
                 const grp = state.customerGroups.find((g) => g.id === c.groupId)?.name ?? '—';
                 const status = customerStatusById.get(c.id);
                 const overdue = Boolean(status?.isOverdue);
-                const openingOnly = status?.statusReason === 'opening_balance_only';
-                const dueDateStr = status?.dueDate ?? c.nextPaymentDueDate ?? null;
-                const overdueDays = status?.overdueDays ?? status?.daysSinceActivity ?? 0;
+                const mv = customerMovementTotalsById.get(c.id) || { debit: 0, credit: 0 };
                 const canEditRow = hasBranchPermission(currentUser, c.branchId, 'canEdit');
                 const canDeleteRow = hasBranchPermission(currentUser, c.branchId, 'canDelete');
                 const regName = state.regions.find((r) => r.id === c.regionId)?.name || 'بدون منطقة';
+                const cleanPhone = (c.phone || '').replace(/[^\d+]/g, '');
+                const smsHref = cleanPhone
+                  ? buildSmsUrl(
+                      c.phone,
+                      `السيد ${c.name}، رصيدكم الحالي لدى ${state.settings.companyName}: ${formatMoney(c.balance, symbol)}`
+                    )
+                  : '';
+                const waHref = cleanPhone
+                  ? buildWhatsAppUrl(
+                      c.phone,
+                      `السيد ${c.name}، رصيدكم الحالي لدى ${state.settings.companyName}: ${formatMoney(c.balance, symbol)}`
+                    )
+                  : '';
+                const isDebitPositive = Number(c.balance || 0) > 0;
                 return (
-                  <div key={c.id} className="p-3 space-y-2 text-xs">
+                  <div key={c.id} className="bg-white dark:bg-slate-900 p-2.5 space-y-2 text-xs">
+                    {/* Row 1: Number badge + name + phone + direct icons */}
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-mono font-bold text-brand-700 dark:text-emerald-400">
-                            {c.code}
-                          </span>
-                          <span className="font-bold text-slate-900 dark:text-slate-100">
-                            <PartyName name={c.name} />
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 num mt-0.5 flex flex-wrap items-center gap-x-2">
-                          {c.phone && <span dir="ltr">{c.phone}</span>}
-                          <span>{regName} · {grp}</span>
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span className="min-w-[26px] h-6 px-1.5 rounded-[5px] bg-[#0f3b6f] text-white font-mono text-[11px] font-bold flex items-center justify-center shrink-0">
+                          {(custPage - 1) * PAGE_SIZE + idx + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-display font-bold text-[13px] text-[#0c2747] dark:text-slate-100 leading-snug">
+                              <PartyName name={c.name} />
+                            </span>
+                            <span className="text-[11px] font-mono font-semibold px-1.5 py-0.5 rounded-[4px] bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                              {c.currencyCode || symbol}
+                            </span>
+                            {(c.isSuspended || overdue) && (
+                              <span className="text-[11px] font-bold text-red-700 dark:text-red-400">
+                                {c.isSuspended ? 'موقوف' : 'متأخر'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11.5px] text-slate-600 dark:text-slate-300 num mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                            {c.phone && <span dir="ltr" className="font-mono font-medium">{c.phone}</span>}
+                            <span>· {regName}</span>
+                            <span>· {grp}</span>
+                          </div>
                         </div>
                       </div>
+
                       <div className="flex items-center gap-1 shrink-0">
+                        {cleanPhone && (
+                          <>
+                            <a
+                              href={waHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="واتساب مباشر"
+                              aria-label={`واتساب ${c.name}`}
+                              className="w-7 h-7 rounded-[5px] bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 inline-flex items-center justify-center"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                            </a>
+                            <a
+                              href={smsHref}
+                              title="رسالة SMS"
+                              aria-label={`SMS ${c.name}`}
+                              className="w-7 h-7 rounded-[5px] bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-400 inline-flex items-center justify-center"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                            </a>
+                            <a
+                              href={`tel:${cleanPhone}`}
+                              title={`اتصال: ${c.phone}`}
+                              aria-label={`اتصال ${c.name}`}
+                              className="w-7 h-7 rounded-[5px] bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 text-[#1b59a3] dark:text-sky-400 inline-flex items-center justify-center"
+                            >
+                              <Phone className="w-3.5 h-3.5" />
+                            </a>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Row 2: Compact 4-col balance bar (افتتاحي / مدين / دائن / الرصيد) */}
+                    <div className="grid grid-cols-4 gap-px bg-slate-200 dark:bg-slate-700 rounded-[5px] overflow-hidden border border-slate-200 dark:border-slate-700 text-center">
+                      <div className="py-1.5 px-1 bg-slate-50 dark:bg-slate-800/80">
+                        <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">افتتاحي</div>
+                        <div className="font-mono font-bold text-[12px] num text-slate-800 dark:text-slate-100 truncate">
+                          {formatMoney(c.openingBalance || 0, '')}
+                        </div>
+                      </div>
+                      <div className="py-1.5 px-1 bg-rose-50/75 dark:bg-rose-950/35">
+                        <div className="text-[11px] font-medium text-rose-700 dark:text-rose-400">مدين</div>
+                        <div className="font-mono font-bold text-[12px] num text-rose-800 dark:text-rose-300 truncate">
+                          {formatMoney(mv.debit, '')}
+                        </div>
+                      </div>
+                      <div className="py-1.5 px-1 bg-emerald-50/75 dark:bg-emerald-950/35">
+                        <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">دائن</div>
+                        <div className="font-mono font-bold text-[12px] num text-emerald-800 dark:text-emerald-300 truncate">
+                          {formatMoney(mv.credit, '')}
+                        </div>
+                      </div>
+                      <div
+                        className={`py-1.5 px-1 ${
+                          isDebitPositive
+                            ? 'bg-red-100/95 dark:bg-red-950/65'
+                            : 'bg-emerald-100/95 dark:bg-emerald-950/65'
+                        }`}
+                      >
+                        <div
+                          className={`text-[11px] font-bold ${
+                            isDebitPositive
+                              ? 'text-red-800 dark:text-red-300'
+                              : 'text-emerald-800 dark:text-emerald-300'
+                          }`}
+                        >
+                          {isDebitPositive ? 'عليكم' : 'لكم / صافي'}
+                        </div>
+                        <div
+                          className={`font-mono font-extrabold text-[12px] num truncate ${
+                            isDebitPositive
+                              ? 'text-red-900 dark:text-red-200'
+                              : 'text-emerald-900 dark:text-emerald-200'
+                          }`}
+                        >
+                          {formatMoney(Math.abs(c.balance || 0), '')}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Row 3: Quick secondary actions */}
+                    <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                      <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">#{c.code}</span>
+                      <div className="flex items-center gap-1">
                         <button
                           type="button"
-                          title="تجهيز إشعار رصيد واتساب"
-                          aria-label={`إشعار رصيد ${c.name}`}
-                          onClick={() => setWaCustomer(c)}
-                          className="p-1.5 text-slate-500 hover:text-emerald-600 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                          onClick={() =>
+                            jumpToRecord({
+                              nav: 'reports',
+                              tab: 'customer_statement',
+                              branchId: c.branchId,
+                              recordId: c.id,
+                            })
+                          }
+                          className="erp-btn h-7 px-2.5 text-[#0f3b6f] dark:text-sky-300 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
                         >
-                          <MessageSquare className="w-3.5 h-3.5" />
+                          <FileText className="w-3 h-3" />
+                          <span>كشف</span>
                         </button>
-                        {c.phone && (
-                          <a
-                            href={`tel:${c.phone.replace(/[^\d+]/g, '')}`}
-                            title={`اتصال مباشر: ${c.phone}`}
-                            aria-label={`اتصال ${c.name}`}
-                            className="p-1.5 text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/40 border border-slate-200 dark:border-slate-700 rounded inline-flex items-center justify-center"
-                          >
-                            <Phone className="w-3.5 h-3.5" />
-                          </a>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setWaCustomer(c)}
+                          className="erp-btn h-7 px-2.5 text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+                        >
+                          <span>إشعار</span>
+                        </button>
                         {canEditRow && (
                           <button
                             type="button"
                             aria-label={`تعديل ${c.name}`}
                             onClick={() => openEditCustomer(c)}
-                            className="p-1.5 text-slate-500 hover:text-brand-600 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                            className="erp-btn h-7 w-7 text-slate-700 dark:text-slate-200 hover:text-brand-600 inline-flex items-center justify-center cursor-pointer"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
@@ -809,54 +1064,41 @@ export function PartiesView() {
                               const res = deleteCustomer(c.id);
                               if (!res.ok && res.error) pushToast('error', res.error);
                             }}
-                            className="p-1.5 text-slate-500 hover:text-red-600 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                            className="erp-btn-danger h-7 w-7 inline-flex items-center justify-center cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
                       </div>
                     </div>
-                    <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/80 text-[11px] num">
-                      <div>
-                        <span className="text-slate-400 block">رقم العميل</span>
-                        <span className="font-mono font-bold text-slate-800 dark:text-slate-100">{c.code}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block">الحالة</span>
-                        <span
-                          className={
-                            c.isSuspended || overdue
-                              ? 'text-red-600 dark:text-red-400 font-semibold'
-                              : openingOnly
-                                ? 'text-amber-700 dark:text-amber-300'
-                                : 'text-emerald-700 dark:text-emerald-400 font-medium'
-                          }
-                        >
-                          {c.isSuspended
-                            ? 'موقوف'
-                            : status?.statusLabel ||
-                              (openingOnly
-                                ? 'افتتاحي'
-                                : overdue
-                                  ? `متأخر ${overdueDays} ي`
-                                  : 'منتظم')}
-                        </span>
-                      </div>
-                      <div className="text-left">
-                        <span className="text-slate-400 block">الرصيد</span>
-                        <span className="font-bold text-slate-900 dark:text-slate-100">
-                          {formatMoney(c.balance, symbol)}
-                        </span>
-                      </div>
-                    </div>
-                    {dueDateStr && (
-                      <div className="text-[10.5px] text-slate-400 num">
-                        الاستحقاق: {dueDateStr}
-                      </div>
-                    )}
                   </div>
                 );
               })
+            )}
+
+            {/* Pinned Directory Totals Bar on Mobile */}
+            {scopedCustomers.length > 0 && (
+              <div
+                data-testid="parties-pinned-bottom-totals"
+                className="sticky bottom-13 z-20 bg-[#0f3b6f] text-white grid grid-cols-4 gap-1 px-2 py-1.5 text-center text-[10px] shadow-lg"
+              >
+                <div>
+                  <div className="text-blue-200">افتتاحي</div>
+                  <div className="font-mono font-bold num truncate">{formatMoney(directoryFooterTotals.opening, '')}</div>
+                </div>
+                <div>
+                  <div className="text-rose-200">مدين</div>
+                  <div className="font-mono font-bold num truncate">{formatMoney(directoryFooterTotals.debit, '')}</div>
+                </div>
+                <div>
+                  <div className="text-emerald-200">دائن</div>
+                  <div className="font-mono font-bold num truncate">{formatMoney(directoryFooterTotals.credit, '')}</div>
+                </div>
+                <div className="bg-amber-400/20 rounded px-1">
+                  <div className="text-amber-200 font-bold">الإجمالي</div>
+                  <div className="font-mono font-extrabold num text-amber-300 truncate">{formatMoney(directoryFooterTotals.balance, symbol)}</div>
+                </div>
+              </div>
             )}
           </div>
 
@@ -978,6 +1220,23 @@ export function PartiesView() {
                       </td>
                       <td className="py-2.5 px-4">
                         <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            title="كشف حساب العميل"
+                            aria-label={`كشف حساب ${c.name}`}
+                            onClick={() =>
+                              jumpToRecord({
+                                nav: 'reports',
+                                tab: 'customer_statement',
+                                branchId: c.branchId,
+                                recordId: c.id,
+                              })
+                            }
+                            className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                          >
+                            <FileText className="w-3 h-3" />
+                            <span>كشف</span>
+                          </button>
                           {c.phone && (
                             <a
                               href={`tel:${c.phone.replace(/[^\d+]/g, '')}`}
@@ -1130,6 +1389,23 @@ export function PartiesView() {
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          title="كشف حساب المورد"
+                          aria-label={`كشف حساب ${s.name}`}
+                          onClick={() =>
+                            jumpToRecord({
+                              nav: 'reports',
+                              tab: 'supplier_statement',
+                              branchId: s.branchId,
+                              recordId: s.id,
+                            })
+                          }
+                          className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>كشف</span>
+                        </button>
                         {canEditSup && (
                           <button
                             type="button"
@@ -1194,6 +1470,23 @@ export function PartiesView() {
                       </td>
                       <td className="py-2.5 px-4">
                         <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            title="كشف حساب المورد"
+                            aria-label={`كشف حساب ${s.name}`}
+                            onClick={() =>
+                              jumpToRecord({
+                                nav: 'reports',
+                                tab: 'supplier_statement',
+                                branchId: s.branchId,
+                                recordId: s.id,
+                              })
+                            }
+                            className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                          >
+                            <FileText className="w-3 h-3" />
+                            <span>كشف</span>
+                          </button>
                           {canEditSup && (
                             <button
                               type="button"
@@ -1583,7 +1876,7 @@ export function PartiesView() {
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div className="hidden print:flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div className="flex items-center gap-3">
                 <img
                   src={printHeader.logoUrl}

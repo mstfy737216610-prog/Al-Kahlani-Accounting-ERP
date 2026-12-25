@@ -1229,6 +1229,16 @@ export function computeIncomeStatement(params: {
   };
 }
 
+export interface BalanceSheetDiagnostic {
+  id: string;
+  label: string;
+  amount: number;
+  detail: string;
+  severity: 'error' | 'warning';
+  targetNav: 'accounting' | 'parties' | 'inventory' | 'sales' | 'vouchers' | 'admin';
+  targetTab?: string;
+}
+
 export interface BalanceSheetSummary {
   assets: {
     cashAndCashboxes: number;
@@ -1251,6 +1261,9 @@ export interface BalanceSheetSummary {
   totalLiabilitiesAndEquity: number;
   balanceDifference: number;
   isBalanced: boolean;
+  unpostedDocsCount: number;
+  unbalancedEntriesCount: number;
+  diagnostics: BalanceSheetDiagnostic[];
 }
 
 export function computeBalanceSheet(params: {
@@ -1264,12 +1277,17 @@ export function computeBalanceSheet(params: {
   const leafAccounts = accounts.filter((a) => !isGroupAccount(a.id, accounts) && inBranch(a.branchId));
 
   // Subledger balances (single source of truth for cash, AR, inventory, AP)
-  const cashAndCashboxes = roundMoney(
-    state.cashboxes.filter((c) => inBranch(c.branchId)).reduce((s, c) => s + c.balance, 0)
-  );
+  const scopedCashboxes = state.cashboxes.filter((c) => inBranch(c.branchId));
+  const cashAndCashboxes = roundMoney(scopedCashboxes.reduce((s, c) => s + c.balance, 0));
+
+  const scopedCustomers = state.customers.filter((c) => inBranch(c.branchId));
   const accountsReceivable = roundMoney(
-    state.customers.filter((c) => inBranch(c.branchId) && c.balance > 0).reduce((s, c) => s + c.balance, 0)
+    scopedCustomers.filter((c) => c.balance > 0).reduce((s, c) => s + c.balance, 0)
   );
+  const customerPrepayments = roundMoney(
+    scopedCustomers.filter((c) => c.balance < 0).reduce((s, c) => s + Math.abs(c.balance), 0)
+  );
+  const netCustomerSubledger = roundMoney(accountsReceivable - customerPrepayments);
 
   const whIds = new Set(state.warehouses.filter((w) => inBranch(w.branchId)).map((w) => w.id));
   const inventoryValuation = roundMoney(
@@ -1287,45 +1305,49 @@ export function computeBalanceSheet(params: {
   const cashboxAccountIds = new Set(
     state.cashboxes.map((c) => c.accountId).filter(Boolean) as string[]
   );
+  const isCashGlAccount = (a: Account) =>
+    Boolean(a.linkedCashboxId) ||
+    cashboxAccountIds.has(a.id) ||
+    a.id === 'acc-101' ||
+    a.id === 'acc-101-main';
+  const isArGlAccount = (a: Account) => Boolean(a.linkedCustomerId) || a.id === 'acc-102';
+  const isInvGlAccount = (a: Account) => Boolean(a.linkedItemId) || a.id === 'acc-104';
+  const isApGlAccount = (a: Account) => Boolean(a.linkedSupplierId) || a.id === 'acc-201';
+
   const otherAssets = roundMoney(
     leafAccounts
       .filter(
         (a) =>
           a.category === 'asset' &&
-          !a.linkedCashboxId &&
-          !cashboxAccountIds.has(a.id) &&
-          !a.linkedCustomerId &&
-          !a.linkedItemId &&
-          a.id !== 'acc-101-main' &&
-          a.id !== 'acc-102' &&
-          a.id !== 'acc-104'
+          !isCashGlAccount(a) &&
+          !isArGlAccount(a) &&
+          !isInvGlAccount(a)
       )
       .reduce((s, a) => s + (Number(a.balance) || 0), 0)
   );
 
   const totalAssets = roundMoney(cashAndCashboxes + accountsReceivable + inventoryValuation + otherAssets);
 
+  const scopedSuppliers = state.suppliers.filter((s) => inBranch(s.branchId));
   const accountsPayable = roundMoney(
-    state.suppliers.filter((s) => inBranch(s.branchId) && s.balance > 0).reduce((s, x) => s + x.balance, 0)
+    scopedSuppliers.filter((s) => s.balance > 0).reduce((s, x) => s + x.balance, 0)
   );
-  const customerPrepayments = roundMoney(
-    state.customers.filter((c) => inBranch(c.branchId) && c.balance < 0).reduce((s, c) => s + Math.abs(c.balance), 0)
+  const supplierPrepayments = roundMoney(
+    scopedSuppliers.filter((s) => s.balance < 0).reduce((s, x) => s + Math.abs(x.balance), 0)
   );
+  const netSupplierSubledger = roundMoney(accountsPayable - supplierPrepayments);
+
   const otherLiabilities = roundMoney(
     customerPrepayments +
       leafAccounts
-        .filter(
-          (a) =>
-            a.category === 'liability' &&
-            !a.linkedSupplierId &&
-            a.id !== 'acc-201'
-        )
+        .filter((a) => a.category === 'liability' && !isApGlAccount(a))
         .reduce((s, a) => s + (Number(a.balance) || 0), 0)
   );
   const totalLiabilities = roundMoney(accountsPayable + otherLiabilities);
 
+  const entries = state.journalEntries || [];
   const income = computeIncomeStatement({
-    entries: state.journalEntries || [],
+    entries,
     accounts,
     invoices: state.invoices,
     vouchers: state.vouchers,
@@ -1347,6 +1369,155 @@ export function computeBalanceSheet(params: {
   const totalEquity = roundMoney(capitalAndOpening + retainedEarnings + income.netIncome);
   const totalLiabilitiesAndEquity = roundMoney(totalLiabilities + totalEquity);
   const balanceDifference = roundMoney(totalAssets - totalLiabilitiesAndEquity);
+
+  // Pinpoint diagnostics — explains exactly WHERE any imbalance comes from
+  const postedKeys = new Set(
+    entries
+      .filter((e) => !e.isReversed && e.referenceType && e.referenceId)
+      .map((e) => `${e.referenceType}:${e.referenceId}`)
+  );
+  const unpostedInvoices = state.invoices.filter(
+    (inv) =>
+      inBranch(inv.branchId) &&
+      isPostedInvoiceDoc(inv) &&
+      (!asOfDate || inv.date <= asOfDate) &&
+      !postedKeys.has(`invoice:${inv.id}`)
+  );
+  const unpostedVouchers = state.vouchers.filter(
+    (v) =>
+      inBranch(v.branchId) &&
+      isPostedVoucherDoc(v) &&
+      (!asOfDate || v.date <= asOfDate) &&
+      !postedKeys.has(`voucher:${v.id}`) &&
+      !postedKeys.has(`payroll:${v.id}`)
+  );
+  const unpostedDocsCount = unpostedInvoices.length + unpostedVouchers.length;
+
+  const unbalancedEntries = entries.filter(
+    (e) =>
+      !e.isReversed &&
+      inBranch(e.branchId) &&
+      (!asOfDate || e.date <= asOfDate) &&
+      Math.abs(roundMoney((e.totalDebit || 0) - (e.totalCredit || 0))) > 0.01
+  );
+  const unbalancedAmount = roundMoney(
+    unbalancedEntries.reduce((s, e) => s + ((e.totalDebit || 0) - (e.totalCredit || 0)), 0)
+  );
+
+  const diagnostics: BalanceSheetDiagnostic[] = [];
+
+  if (unpostedDocsCount > 0) {
+    const unpostedTotal = roundMoney(
+      unpostedInvoices.reduce((s, i) => s + (i.netTotal || 0), 0) +
+        unpostedVouchers.reduce((s, v) => s + (v.amount || 0), 0)
+    );
+    diagnostics.push({
+      id: 'unposted_docs',
+      label: 'مستندات لم تُرحّل تلقائياً لدفتر اليومية',
+      amount: unpostedTotal,
+      detail: `${unpostedInvoices.length} فاتورة و ${unpostedVouchers.length} سند بحاجة لترحيل فوري إلى القيود اليومية.`,
+      severity: 'error',
+      targetNav: 'accounting',
+      targetTab: 'journal',
+    });
+  }
+
+  if (unbalancedEntries.length > 0) {
+    diagnostics.push({
+      id: 'unbalanced_entries',
+      label: 'قيود يومية غير متوازنة',
+      amount: unbalancedAmount,
+      detail: `يوجد ${unbalancedEntries.length} قيد غير متوازن (المدين لا يساوي الدائن): ${unbalancedEntries
+        .slice(0, 3)
+        .map((e) => e.entryNumber)
+        .join('، ')}`,
+      severity: 'error',
+      targetNav: 'accounting',
+      targetTab: 'journal',
+    });
+  }
+
+  if (Math.abs(balanceDifference) > 0.05) {
+    const cashGlTotal = roundMoney(
+      leafAccounts.filter(isCashGlAccount).reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    );
+    const cashDiff = roundMoney(cashAndCashboxes - cashGlTotal);
+    if (Math.abs(cashDiff) > 0.05) {
+      diagnostics.push({
+        id: 'cashbox_gl_diff',
+        label: 'فرق بين الصناديق وحساباتها في شجرة الحسابات',
+        amount: cashDiff,
+        detail: `رصيد الصناديق (${cashAndCashboxes.toLocaleString('en-US')}) ≠ حسابات النقدية بالأستاذ (${cashGlTotal.toLocaleString('en-US')}).`,
+        severity: 'error',
+        targetNav: 'accounting',
+        targetTab: 'cashboxes',
+      });
+    }
+
+    const arGlTotal = roundMoney(
+      leafAccounts.filter(isArGlAccount).reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    );
+    const arDiff = roundMoney(netCustomerSubledger - arGlTotal);
+    if (Math.abs(arDiff) > 0.05) {
+      diagnostics.push({
+        id: 'ar_gl_diff',
+        label: 'فرق بين ذمم العملاء وحساب العملاء في الأستاذ',
+        amount: arDiff,
+        detail: `صافي ذمم العملاء (${netCustomerSubledger.toLocaleString('en-US')}) ≠ حساب العملاء بالأستاذ (${arGlTotal.toLocaleString('en-US')}).`,
+        severity: 'error',
+        targetNav: 'parties',
+      });
+    }
+
+    const apGlTotal = roundMoney(
+      leafAccounts.filter(isApGlAccount).reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    );
+    const apDiff = roundMoney(netSupplierSubledger - apGlTotal);
+    if (Math.abs(apDiff) > 0.05) {
+      diagnostics.push({
+        id: 'ap_gl_diff',
+        label: 'فرق بين ذمم الموردين وحساب الموردين في الأستاذ',
+        amount: apDiff,
+        detail: `صافي ذمم الموردين (${netSupplierSubledger.toLocaleString('en-US')}) ≠ حساب الموردين بالأستاذ (${apGlTotal.toLocaleString('en-US')}).`,
+        severity: 'error',
+        targetNav: 'parties',
+      });
+    }
+
+    const invGlTotal = roundMoney(
+      leafAccounts.filter(isInvGlAccount).reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    );
+    const invDiff = roundMoney(inventoryValuation - invGlTotal);
+    if (Math.abs(invDiff) > 0.05) {
+      diagnostics.push({
+        id: 'inv_gl_diff',
+        label: 'فرق بين قيمة المخزون الفعلي وحساب المخزون في الأستاذ',
+        amount: invDiff,
+        detail: `قيمة المخزون (${inventoryValuation.toLocaleString('en-US')}) ≠ حساب المخزون بالأستاذ (${invGlTotal.toLocaleString('en-US')}).`,
+        severity: 'error',
+        targetNav: 'inventory',
+      });
+    }
+
+    const explainedBySubledgers = roundMoney(cashDiff + arDiff - apDiff + invDiff);
+    const residualGap = roundMoney(balanceDifference - explainedBySubledgers);
+    if (Math.abs(residualGap) > 0.05 || diagnostics.length === 0) {
+      const gapValue = Math.abs(residualGap) > 0.05 ? residualGap : balanceDifference;
+      diagnostics.push({
+        id: 'equity_opening_gap',
+        label:
+          gapValue > 0
+            ? 'زيادة في الأصول غير مقابَلة برأس المال أو الأرصدة الافتتاحية'
+            : 'زيادة في الخصوم/حقوق الملكية غير مقابَلة بأصول',
+        amount: gapValue,
+        detail:
+          'غالباً ناتج عن رصيد افتتاحي (عميل/مورد/بضاعة/صندوق) أُدخل دون قيد مقابل في حساب رأس المال والأرصدة الافتتاحية (301).',
+        severity: 'warning',
+        targetNav: 'accounting',
+        targetTab: 'tree',
+      });
+    }
+  }
 
   return {
     assets: {
@@ -1370,6 +1541,9 @@ export function computeBalanceSheet(params: {
     totalLiabilitiesAndEquity,
     balanceDifference,
     isBalanced: Math.abs(balanceDifference) <= 0.05,
+    unpostedDocsCount,
+    unbalancedEntriesCount: unbalancedEntries.length,
+    diagnostics,
   };
 }
 

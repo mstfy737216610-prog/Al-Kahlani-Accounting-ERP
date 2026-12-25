@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, CloudDownload, Copy, Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
+import { Check, CloudDownload, Copy, Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { LoginScreen } from './components/LoginScreen';
 import { Layout } from './components/Layout';
@@ -26,11 +26,13 @@ import { SettingsView } from './components/SettingsView';
 import { SyncMergeView } from './components/SyncMergeView';
 import { AuditLogView } from './components/AuditLogView';
 import { AlertsCenterView } from './components/AlertsCenterView';
-import { getAndroidBridge } from './utils/databaseEngine';
+import { DatabaseSetupWizardModal } from './components/DatabaseSetupWizardModal';
+import { checkAndroidSecurityIntegrity, getAndroidBridge } from './utils/databaseEngine';
 import { resolveTenantId } from './utils/cloudSyncService';
 import {
+  DEFAULT_TRIAL_DAYS,
+  evaluateAppLockState,
   getDeviceFingerprint,
-  hashMasterKey,
   isLicenseLockEnforced,
   loadLastSeenEpochDay,
   loadStoredActivation,
@@ -88,6 +90,38 @@ function LicenseLockScreen({
   const [devPassword, setDevPassword] = useState('');
   const [showDevPassword, setShowDevPassword] = useState(false);
   const [devBusy, setDevBusy] = useState(false);
+  const [copiedFp, setCopiedFp] = useState(false);
+  const devTapRef = useRef<number[]>([]);
+
+  const handleCopyDeviceId = () => {
+    navigator.clipboard?.writeText(fp).catch(() => {});
+    setCopiedFp(true);
+    window.setTimeout(() => setCopiedFp(false), 1800);
+  };
+
+  // الوصول المخفي لبوابة المطور من شاشة القفل (Ctrl+Shift+D أو 5 نقرات سريعة على رأس البطاقة)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        setErr('');
+        setDevPanelOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleSecretLockTap = () => {
+    const now = Date.now();
+    const recent = [...devTapRef.current.filter((t) => now - t <= 2500), now];
+    devTapRef.current = recent;
+    if (recent.length >= 5) {
+      devTapRef.current = [];
+      setErr('');
+      setDevPanelOpen(true);
+    }
+  };
 
   const handleDevDirectUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -236,39 +270,106 @@ function LicenseLockScreen({
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center p-6">
       <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-7 space-y-5 text-xs shadow-sm">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-400 flex items-center justify-center">
+        <div className="flex items-center gap-3 select-none" onClick={handleSecretLockTap}>
+          <div className="w-10 h-10 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-400 flex items-center justify-center shrink-0">
             <Lock className="w-5 h-5" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-base font-display font-bold text-slate-900 dark:text-slate-100">
-              التفعيل وربط الفرع
+              تفعيل الاشتراك وفتح النظام
             </h1>
-            <p className="text-slate-500 mt-0.5">{state.settings.companyName}</p>
+            <p className="text-slate-500 mt-0.5 truncate">{state.settings.companyName}</p>
           </div>
         </div>
 
-        <form onSubmit={handleJoinBranch} className="p-3.5 rounded-xl bg-brand-50 dark:bg-brand-950/30 border border-brand-200 dark:border-brand-800 space-y-2.5">
-          <label htmlFor="lock-join-key" className="block font-bold text-brand-900 dark:text-brand-200">
-            تفعيل / ربط فرع بمفتاح (Multi-Device)
-          </label>
-          <input
-            id="lock-join-key"
-            type="text"
-            dir="ltr"
-            value={joinKeyInput}
-            onChange={(e) => setJoinKeyInput(e.target.value)}
-            placeholder="BR-XXXX-XXXX"
-            className="w-full h-10 px-3 font-mono text-xs bg-white dark:bg-slate-900 border border-brand-300 dark:border-brand-700 rounded-lg"
-          />
+        {/* Device ID Box with one-click Copy */}
+        <div
+          data-testid="lock-device-id-box"
+          className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+        >
+          <div className="min-w-0">
+            <div className="text-[10.5px] font-bold text-slate-600 dark:text-slate-300">
+              معرّف الجهاز (أرسله للمطور للحصول على المفتاح أو المزامنة)
+            </div>
+            <code
+              dir="ltr"
+              data-testid="lock-device-id-value"
+              className="block mt-0.5 font-mono font-extrabold text-[11.5px] tracking-wide text-brand-700 dark:text-brand-200 whitespace-nowrap select-all"
+            >
+              {fp}
+            </code>
+          </div>
+          <button
+            type="button"
+            data-testid="lock-copy-device-id-btn"
+            onClick={handleCopyDeviceId}
+            className="h-9 px-3 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-bold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            {copiedFp ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copiedFp ? 'تم النسخ' : 'نسخ معرّف الجهاز'}</span>
+          </button>
+        </div>
+
+        {/* Primary License / Subscription Activation Form */}
+        <form onSubmit={handleUnlock} className="p-3.5 rounded-xl bg-brand-50/70 dark:bg-slate-950/60 border border-brand-200 dark:border-slate-700 space-y-2.5">
+          <div>
+            <label htmlFor="lock-key" className="block font-bold text-brand-900 dark:text-brand-200 mb-1">
+              مفتاح الاشتراك / التفعيل المرتبط بجهازك
+            </label>
+            <textarea
+              id="lock-key"
+              data-testid="lock-license-key-input"
+              dir="ltr"
+              rows={2}
+              value={keyInput}
+              onChange={(e) => setKeyInput(e.target.value)}
+              placeholder="ALK-XXXX-XXXX-XXXX-XXXX"
+              className="w-full p-2.5 font-mono text-xs bg-white dark:bg-slate-950 border border-brand-300 dark:border-slate-700 rounded-lg"
+            />
+          </div>
+
+          {err && (
+            <div role="alert" data-testid="lock-error-banner" className="text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2 font-semibold">
+              {err}
+            </div>
+          )}
+
           <button
             type="submit"
-            disabled={joinBusy || !joinKeyInput.trim()}
-            className="w-full h-10 bg-brand-600 hover:bg-brand-700 disabled:opacity-60 text-white font-bold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+            data-testid="lock-activate-submit-btn"
+            className="w-full h-10 bg-brand-600 hover:bg-brand-700 text-white font-bold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
           >
-            {joinBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
-            <span>ربط الفرع والعمل أوفلاين</span>
+            <KeyRound className="w-4 h-4" />
+            <span>تفعيل الاشتراك وفتح النظام</span>
           </button>
+          <p className="text-[10.5px] text-slate-600 dark:text-slate-400 leading-relaxed text-center">
+            لتفعيل الاشتراك أو تجربة المزامنة السحابية بمدة محددة، انسخ معرّف الجهاز وأرسله للمطور.
+          </p>
+        </form>
+
+        <form onSubmit={handleJoinBranch} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+          <label htmlFor="lock-join-key" className="block font-bold text-slate-700 dark:text-slate-200">
+            ربط جهاز فرع إضافي بمفتاح الفرع (Multi-Device)
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="lock-join-key"
+              type="text"
+              dir="ltr"
+              value={joinKeyInput}
+              onChange={(e) => setJoinKeyInput(e.target.value)}
+              placeholder="BR-XXXX-XXXX"
+              className="flex-1 min-w-0 h-9 px-3 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+            />
+            <button
+              type="submit"
+              disabled={joinBusy || !joinKeyInput.trim()}
+              className="h-9 px-3 bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {joinBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+              <span>ربط الفرع</span>
+            </button>
+          </div>
         </form>
 
         {/* Direct Organization Import Bypass (Google Drive .db / .alk-org.json) */}
@@ -333,56 +434,9 @@ function LicenseLockScreen({
           )}
         </div>
 
-        <form onSubmit={handleUnlock} className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-          <div>
-            <label htmlFor="lock-key" className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-              مفتاح الترخيص
-            </label>
-            <textarea
-              id="lock-key"
-              dir="ltr"
-              rows={2}
-              value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
-              placeholder="ALK-XXXX-XXXX-XXXX"
-              className="w-full p-2.5 font-mono text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-            />
-          </div>
-
-          {err && (
-            <div role="alert" className="text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
-              {err}
-            </div>
-          )}
-
-          <button
-            type="submit"
-            className="w-full h-10 bg-slate-800 hover:bg-slate-900 text-white font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <KeyRound className="w-4 h-4" />
-            <span>تفعيل وفتح النظام</span>
-          </button>
-        </form>
-
-        {/* Direct Platform Developer Access from Lock Screen */}
-        <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
-          <button
-            type="button"
-            data-testid="lock-dev-login-toggle"
-            onClick={() => {
-              setErr('');
-              setDevPanelOpen((v) => !v);
-            }}
-            className="w-full py-2 px-3 rounded-lg bg-slate-900/5 dark:bg-slate-800/70 hover:bg-slate-900/10 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center justify-between cursor-pointer"
-          >
-            <span className="inline-flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>دخول مطوّر المنصة مباشرة (بريد أو هاتف)</span>
-            </span>
-            <ChevronDown className={`w-4 h-4 transition-transform ${devPanelOpen ? 'rotate-180' : ''}`} />
-          </button>
-
-          {devPanelOpen && (
+        {/* Hidden Platform Developer Access (revealed only via Ctrl+Shift+D or 5 rapid taps on header) */}
+        {devPanelOpen && (
+          <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
             <form
               onSubmit={(e) => void handleDevDirectUnlock(e)}
               className="mt-2.5 p-3.5 rounded-xl bg-slate-950 text-slate-100 border border-amber-500/40 space-y-2.5"
@@ -436,8 +490,8 @@ function LicenseLockScreen({
                 <span>فتح لوحة المطور مباشرة</span>
               </button>
             </form>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -453,8 +507,17 @@ function AppShell() {
     isOwnerPreviewingSubscriber,
     returnToOwnerPortal,
     subscriptionAccess,
+    updateSettings,
   } = useStore();
   const [licVersion, setLicVersion] = useState(0);
+  const [androidSecurityWarning, setAndroidSecurityWarning] = useState<string>('');
+
+  useEffect(() => {
+    const report = checkAndroidSecurityIntegrity();
+    if (report && report.warning) {
+      setAndroidSecurityWarning(report.warning);
+    }
+  }, []);
 
   useEffect(() => {
     const tenantId = resolveTenantId(state);
@@ -471,24 +534,28 @@ function AppShell() {
 
   const lockCheck = useMemo(() => {
     void licVersion;
-    if (isOwnerPortal) return { locked: false, message: '' };
-    if (isLocallyActivatedByOrgImport(state.settings.syncConfig)) {
-      return { locked: false, message: '' };
-    }
-    if (!isLicenseLockEnforced()) return { locked: false, message: '' };
-    const stored = loadStoredActivation();
-    if (!stored) {
-      return { locked: true, message: 'يرجى تفعيل الفرع عبر مفتاح الربط أو استعادة النسخة السحابية.' };
-    }
-    const res = validateHardwareLicenseKey({
-      key: stored.key,
+    return evaluateAppLockState({
+      isOwnerPortal,
+      isOrgImported: isLocallyActivatedByOrgImport(state.settings.syncConfig),
+      manualLockEnforced: isLicenseLockEnforced(),
+      hasRegisteredAccount: Boolean(state.settings.hasRegisteredAccount),
+      storedActivation: loadStoredActivation(),
       currentDeviceFingerprint: getDeviceFingerprint(),
-      referenceDate: todayIso,
+      todayIso,
       lastSeenEpochDay: loadLastSeenEpochDay(),
       masterKeyHash: state.ownerConfig.ownerPortalActivationKeyHash,
+      trialStartIso: state.settings.trialStartIso,
+      trialDays: DEFAULT_TRIAL_DAYS,
     });
-    return { locked: !res.valid, message: res.valid ? '' : res.message };
-  }, [licVersion, todayIso, isOwnerPortal, state.ownerConfig.ownerPortalActivationKeyHash, state.settings.syncConfig]);
+  }, [
+    licVersion,
+    todayIso,
+    isOwnerPortal,
+    state.ownerConfig.ownerPortalActivationKeyHash,
+    state.settings.syncConfig,
+    state.settings.hasRegisteredAccount,
+    state.settings.trialStartIso,
+  ]);
 
   if (lockCheck.locked) {
     return (
@@ -509,8 +576,47 @@ function AppShell() {
     return <LoginScreen />;
   }
 
+  const needsDbSetupWizard =
+    !isOwnerPortal &&
+    !isOwnerPreviewingSubscriber &&
+    currentUser.role === 'admin' &&
+    Boolean(state.settings.hasRegisteredAccount) &&
+    !state.settings.databaseSetupCompleted &&
+    !state.settings.dbPasswordConfiguredAt &&
+    !state.settings.syncConfig?.lockedBranchId;
+
   return (
     <>
+      <DatabaseSetupWizardModal
+        open={needsDbSetupWizard}
+        tenantId={resolveTenantId(state)}
+        initialCompanyName={state.settings.companyName || ''}
+        onComplete={({ databaseName, companyName, configuredAt }) => {
+          updateSettings({
+            databaseName,
+            companyName,
+            dbPasswordConfiguredAt: configuredAt,
+            databaseSetupCompleted: true,
+          });
+        }}
+      />
+      {androidSecurityWarning && (
+        <div
+          dir="rtl"
+          role="alert"
+          data-testid="android-security-warning-banner"
+          className="no-print bg-red-900 text-red-50 border-b border-red-700 px-4 py-2 text-xs flex items-center justify-between gap-2"
+        >
+          <span>{androidSecurityWarning}</span>
+          <button
+            type="button"
+            onClick={() => setAndroidSecurityWarning('')}
+            className="px-2 py-0.5 rounded bg-red-800 hover:bg-red-700 text-white text-[11px] font-bold cursor-pointer"
+          >
+            إخفاء
+          </button>
+        </div>
+      )}
       {isOwnerPreviewingSubscriber && (
         <div
           dir="rtl"

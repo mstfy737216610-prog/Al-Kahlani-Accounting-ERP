@@ -17,6 +17,7 @@ import {
   MAX_LICENSE_YEARS,
   MIN_LICENSE_YEARS,
   countMarkerDigits,
+  generateCloudSyncGrantToken,
   generateHardwareLicenseKey,
   getDeviceFingerprint,
   getExpectedDigitCounts,
@@ -27,6 +28,7 @@ import {
   setLicenseLockEnforced,
   validateHardwareLicenseKey,
   type GeneratedLicenseResult,
+  type GeneratedSyncGrantResult,
   type LicenseValidationResult,
 } from '../utils/licenseEngine';
 
@@ -59,6 +61,29 @@ export function LicenseGeneratorPanel() {
   // Client lock-mode simulation toggle
   const [lockEnforced, setLockEnforcedState] = useState(() => isLicenseLockEnforced());
   const [storedActivation, setStoredActivation] = useState(() => loadStoredActivation());
+
+  // Timed Cloud Sync Grant generator
+  const [syncDeviceFp, setSyncDeviceFp] = useState(currentDeviceFp);
+  const [syncDays, setSyncDays] = useState<number>(30);
+  const [syncIssueDate, setSyncIssueDate] = useState(todayIso);
+  const [generatedSync, setGeneratedSync] = useState<GeneratedSyncGrantResult | null>(null);
+  const [copiedSyncToken, setCopiedSyncToken] = useState(false);
+
+  const handleGenerateSyncGrant = (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = generateCloudSyncGrantToken({
+        deviceFingerprint: syncDeviceFp,
+        days: syncDays,
+        issueDate: syncIssueDate,
+      });
+      setGeneratedSync(res);
+      setCopiedSyncToken(false);
+      pushToast('success', `تم توليد رمز مزامنة سحابية لمدة ${res.days} يوماً (حتى ${res.expiresAt}).`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'تعذّر توليد رمز المزامنة.');
+    }
+  };
 
   const previewCounts = useMemo(
     () => getExpectedDigitCounts(Math.max(MIN_LICENSE_YEARS, Math.min(MAX_LICENSE_YEARS, years || 1))),
@@ -102,7 +127,7 @@ export function LicenseGeneratorPanel() {
 
       pushToast(
         'success',
-        `تم توليد مفتاح اشتراك لمدة ${res.years} ${res.years === 1 ? 'سنة' : 'سنوات'} (حد الفروع: ${safeBranches}) ويعمل على متعدد الأجهزة.`
+        `تم توليد مفتاح اشتراك مرتبط بمعرّف الجهاز لمدة ${res.years} ${res.years === 1 ? 'سنة' : 'سنوات'} (حد الفروع: ${safeBranches}).`
       );
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'تعذر توليد المفتاح.');
@@ -271,14 +296,17 @@ export function LicenseGeneratorPanel() {
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label htmlFor="gen-fp" className="font-medium text-slate-700 dark:text-slate-300">
-                  مرجع الشركة / المفتاح المرجعي
+                  معرّف جهاز المشترك (مربوط بالجهاز لمنع النقل)
                 </label>
                 <button
                   type="button"
-                  onClick={() => setClientFp(currentDeviceFp)}
+                  onClick={() => {
+                    setClientFp(currentDeviceFp);
+                    navigator.clipboard?.writeText(currentDeviceFp).catch(() => {});
+                  }}
                   className="text-[11px] text-brand-700 dark:text-emerald-400 hover:underline cursor-pointer"
                 >
-                  تعبئة مرجع تلقائي
+                  استخدام ونسخ معرّف هذا الجهاز
                 </button>
               </div>
               <input
@@ -288,7 +316,7 @@ export function LicenseGeneratorPanel() {
                 required
                 value={clientFp}
                 onChange={(e) => setClientFp(e.target.value)}
-                placeholder="TENANT-REF-01"
+                placeholder="ALK-XXXX-XXXX-XXXX-XXXX"
                 className="w-full h-10 px-3 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-right"
               />
             </div>
@@ -566,6 +594,123 @@ export function LicenseGeneratorPanel() {
               </div>
             )}
           </div>
+          {/* Timed Cloud Sync Grant Generator */}
+          <form
+            onSubmit={handleGenerateSyncGrant}
+            data-testid="sync-grant-generator-panel"
+            className="bg-white dark:bg-slate-900 border border-brand-200 dark:border-slate-700 rounded-xl p-5 space-y-3"
+          >
+            <h3 className="text-sm font-display font-bold text-brand-900 dark:text-brand-200 flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-brand-600" />
+              <span>تفعيل مزامنة سحابية بمدة محددة (SYN)</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              المزامنة السحابية متوقفة افتراضياً للمشتركين الجدد. أدخل معرّف جهاز المشترك وحدد المدة بالأيام لتوليد رمز موقّت يتوقف تلقائياً عند انتهاء المدة.
+            </p>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="sync-grant-fp" className="text-slate-600 dark:text-slate-300 font-medium">
+                  معرّف جهاز المشترك
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setSyncDeviceFp(currentDeviceFp)}
+                  className="text-[10.5px] text-brand-700 dark:text-brand-200 hover:underline cursor-pointer"
+                >
+                  تعبئة معرّف هذا الجهاز
+                </button>
+              </div>
+              <input
+                id="sync-grant-fp"
+                type="text"
+                dir="ltr"
+                required
+                value={syncDeviceFp}
+                onChange={(e) => setSyncDeviceFp(e.target.value)}
+                placeholder="ALK-XXXX-XXXX-XXXX-XXXX"
+                className="w-full h-9 px-3 font-mono text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="sync-grant-days" className="block text-slate-600 dark:text-slate-300 font-medium mb-1">
+                  مدة التجربة / التفعيل (أيام)
+                </label>
+                <input
+                  id="sync-grant-days"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={syncDays}
+                  onChange={(e) => setSyncDays(Math.max(1, Math.min(3650, Number(e.target.value) || 7)))}
+                  className="w-full h-9 px-2.5 num font-bold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+              <div>
+                <label htmlFor="sync-grant-date" className="block text-slate-600 dark:text-slate-300 font-medium mb-1">
+                  تاريخ البدء
+                </label>
+                <input
+                  id="sync-grant-date"
+                  type="date"
+                  value={syncIssueDate}
+                  onChange={(e) => setSyncIssueDate(e.target.value)}
+                  className="w-full h-9 px-2 num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              {[7, 14, 30, 90, 365].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setSyncDays(d)}
+                  className={`px-2 h-7 rounded text-[11px] font-semibold num cursor-pointer ${
+                    syncDays === d
+                      ? 'bg-brand-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {d} يوم
+                </button>
+              ))}
+            </div>
+            <button
+              type="submit"
+              data-testid="generate-sync-grant-btn"
+              className="w-full h-9 bg-brand-600 hover:bg-brand-700 text-white font-bold rounded-lg cursor-pointer"
+            >
+              توليد رمز مزامنة مؤقت ({syncDays} يوماً)
+            </button>
+            {generatedSync && (
+              <div className="p-3 rounded-lg bg-brand-50 dark:bg-slate-950 border border-brand-200 dark:border-slate-700 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-brand-900 dark:text-brand-200">
+                    ينتهي في: <span className="num">{generatedSync.expiresAt}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(generatedSync.token).catch(() => {});
+                      setCopiedSyncToken(true);
+                      window.setTimeout(() => setCopiedSyncToken(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-brand-600 hover:bg-brand-700 text-white rounded-md font-semibold cursor-pointer"
+                  >
+                    {copiedSyncToken ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedSyncToken ? 'تم النسخ' : 'نسخ الرمز'}</span>
+                  </button>
+                </div>
+                <div
+                  dir="ltr"
+                  data-testid="generated-sync-grant-token"
+                  className="font-mono text-xs font-bold break-all bg-white dark:bg-slate-900 p-2 rounded border border-brand-200 dark:border-slate-700 select-all"
+                >
+                  {generatedSync.token}
+                </div>
+              </div>
+            )}
+          </form>
         </div>
       </div>
     </div>

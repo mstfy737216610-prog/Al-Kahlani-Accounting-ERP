@@ -1255,18 +1255,12 @@ export function AccountingView() {
                 type="button"
                 data-testid="run-journal-backfill-btn"
                 onClick={() => {
-                  const res = runJournalBackfill();
-                  pushToast(
-                    'success',
-                    res.addedCount > 0
-                      ? `تم ترحيل ${res.addedCount} قيداً تاريخياً إلى دفتر اليومية.`
-                      : 'جميع المستندات السابقة مرحّلة مسبقاً في دفتر اليومية.'
-                  );
+                  runJournalBackfill();
                 }}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                className="erp-btn inline-flex items-center gap-1.5 h-8 px-3 text-xs font-semibold cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5 text-brand-600" />
-                <span>ترحيل القيود التاريخية</span>
+                <span>فحص ومزامنة الترحيل</span>
               </button>
               {canManageAccounts && (
                 <button

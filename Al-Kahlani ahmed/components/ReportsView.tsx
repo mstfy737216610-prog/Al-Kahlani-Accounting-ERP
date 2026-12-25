@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowUpLeft, CalendarClock, Download, Lock, MapPin, MessageCircle, Phone, Printer, X } from 'lucide-react';
+import { ArrowUpLeft, CalendarClock, Columns3, Download, Eye, Lock, MapPin, MessageCircle, Phone, Printer, X } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { CustomerFollowUpModal } from './CustomerFollowUpModal';
 import {
@@ -34,6 +34,7 @@ import {
   buildCustomerGroupTotalsReport,
   buildItemGroupTotalsReport,
   buildScopedCustomerStatement,
+  buildScopedSupplierStatement,
   buildSupplierGroupTotalsReport,
   type ReportCategoryId,
 } from '../utils/reportBuilders';
@@ -54,11 +55,22 @@ import {
   getResolvedWorkSchedule,
 } from '../utils/attendanceExpenseStocktake';
 import { resolveWorkerExpensesAccount } from '../utils/journalEngine';
+import { buildDailyMovementReport } from '../utils/dailyMovementEngine';
+import {
+  ReportColumnCustomizerModal,
+  loadReportPrintPrefs,
+  type ReportColumnSpec,
+  type ReportPrintPrefs,
+} from './ui/ReportColumnCustomizerModal';
+import { formatEnglishDateTime } from '../utils/dateFilterHelpers';
+import { DocumentDrillDownModal, type DrillDownTarget } from './ui/DocumentDrillDownModal';
 
 type ReportKey =
+  | 'daily_movement'
   | 'daily_sales'
   | 'top_items_customers'
   | 'customer_statement'
+  | 'supplier_statement'
   | 'group_balances_summary'
   | 'customer_aging'
   | 'overdue_customers_range'
@@ -98,20 +110,61 @@ export function ReportsView() {
   const { state, currentUser, activeBranchId, todayIso, deepLink, clearDeepLink, jumpToRecord } = useStore();
   const [report, setReport] = useState<ReportKey>('customer_statement');
   const [reportCategory, setReportCategory] = useState<ReportCategory>('all');
-  const [reportDepth, setReportDepth] = useState<'detailed' | 'summary'>('detailed');
+  const [reportDepth, setReportDepth] = useState<'detailed' | 'summary' | 'items'>('detailed');
   const [includeCashInvoices, setIncludeCashInvoices] = useState<boolean>(false);
+  const [drillDownTarget, setDrillDownTarget] = useState<DrillDownTarget | null>(null);
+  const [dmOpType, setDmOpType] = useState<string>('all');
+  const [dmCurrency, setDmCurrency] = useState<string>('all');
+  const [dmUser, setDmUser] = useState<string>('all');
   const [fromDate, setFromDate] = useState('2026-01-01');
 
   useEffect(() => {
-    if (deepLink?.nav === 'reports' && deepLink.tab === 'audit') {
+    if (reportDepth === 'items' && report !== 'customer_statement' && report !== 'supplier_statement') {
+      setReportDepth('detailed');
+    }
+  }, [report, reportDepth]);
+
+  useEffect(() => {
+    if (!deepLink || deepLink.nav !== 'reports') return;
+    if (deepLink.branchId && currentUser?.role === 'admin') {
+      setReportBranchFilter(deepLink.branchId);
+    }
+    if (deepLink.tab === 'audit' || deepLink.tab === 'audit_log_report') {
       setReport('audit_log_report');
       clearDeepLink();
-    } else if (deepLink?.nav === 'reports' && deepLink.tab === 'customer_statement') {
+    } else if (deepLink.tab === 'customer_statement') {
       setReport('customer_statement');
-      if (deepLink.recordId) setSelectedCustomerId(deepLink.recordId);
+      if (deepLink.recordId) {
+        setSelectedCustomerId(deepLink.recordId);
+        setFilterCustomerId(deepLink.recordId);
+      }
+      clearDeepLink();
+    } else if (deepLink.tab === 'supplier_statement') {
+      setReport('supplier_statement');
+      if (deepLink.recordId) setSelectedSupplierId(deepLink.recordId);
+      clearDeepLink();
+    } else if (deepLink.tab === 'single_item_trace' || deepLink.tab === 'item_statement') {
+      setReport('single_item_trace');
+      if (deepLink.recordId) setSelectedTraceItemId(deepLink.recordId);
+      clearDeepLink();
+    } else if (deepLink.tab === 'cashbox_statement') {
+      setReport('cashbox_statement');
+      if (deepLink.recordId) setSelectedCashboxId(deepLink.recordId);
+      clearDeepLink();
+    } else if (deepLink.tab === 'worker_expenses_attendance') {
+      setReport('worker_expenses_attendance');
+      if (deepLink.recordId) {
+        setWorkerReportMode('single_employee');
+        setWorkerReportEmpId(deepLink.recordId);
+      }
+      clearDeepLink();
+    } else if (deepLink.tab && UNIFIED_REPORT_CATALOG.some((r) => r.id === deepLink.tab)) {
+      setReport(deepLink.tab as ReportKey);
+      clearDeepLink();
+    } else if (deepLink.branchId) {
       clearDeepLink();
     }
-  }, [deepLink, clearDeepLink]);
+  }, [deepLink, clearDeepLink, currentUser?.role]);
   const [stmtFollowUp, setStmtFollowUp] = useState<'message' | 'promise' | null>(null);
   const [followUpTarget, setFollowUpTarget] = useState<{
     id: string;
@@ -127,6 +180,7 @@ export function ReportsView() {
   const [toDate, setToDate] = useState(todayIso);
   const [reportBranchFilter, setReportBranchFilter] = useState<string>('follow');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [filterCustomerId, setFilterCustomerId] = useState('');
   const [selectedCashboxId, setSelectedCashboxId] = useState('all');
   const [selectedTraceItemId, setSelectedTraceItemId] = useState('');
@@ -147,6 +201,29 @@ export function ReportsView() {
   const [workerReportMode, setWorkerReportMode] = useState<'branch_total' | 'all_branches' | 'single_employee'>('branch_total');
   const [workerReportMonth, setWorkerReportMonth] = useState<string>(todayIso.slice(0, 7));
   const [workerReportEmpId, setWorkerReportEmpId] = useState<string>('');
+  const [customizerOpen, setCustomizerOpen] = useState(false);
+
+  const defaultReportColumns = useMemo<ReportColumnSpec[]>(
+    () => [
+      { id: 'date', label: 'التاريخ', visible: true, width: 'sm' },
+      { id: 'doc', label: 'رقم المستند', visible: true, width: 'sm' },
+      { id: 'desc', label: 'البيان / الوصف', visible: true, width: 'lg' },
+      { id: 'branch', label: 'الفرع / المخزن', visible: true, width: 'md' },
+      { id: 'debit', label: 'مدين / وارد', visible: true, width: 'md' },
+      { id: 'credit', label: 'دائن / صادر', visible: true, width: 'md' },
+      { id: 'balance', label: 'الرصيد / الصافي', visible: true, width: 'md' },
+    ],
+    []
+  );
+  const [reportPrintPrefs, setReportPrintPrefs] = useState<ReportPrintPrefs>(() => ({
+    ...loadReportPrintPrefs(report, defaultReportColumns),
+    paper: state.settings.defaultPrintPaper || loadReportPrintPrefs(report, defaultReportColumns).paper,
+    fontScale: state.settings.printFontScale || loadReportPrintPrefs(report, defaultReportColumns).fontScale,
+  }));
+  useEffect(() => {
+    const loaded = loadReportPrintPrefs(report, defaultReportColumns);
+    setReportPrintPrefs(loaded);
+  }, [report, defaultReportColumns]);
 
   const effectiveBranchId =
     currentUser?.role === 'admin'
@@ -366,6 +443,40 @@ export function ReportsView() {
         : [],
     [state.suppliers, effectiveBranchId, currentUser]
   );
+
+  const effectiveSupplier =
+    scopedSuppliers.find((s) => s.id === selectedSupplierId) ?? scopedSuppliers[0] ?? null;
+
+  const supplierStmt = useMemo(() => {
+    if (!effectiveSupplier) return null;
+    return buildScopedSupplierStatement({
+      supplier: effectiveSupplier,
+      invoices: state.invoices,
+      vouchers: state.vouchers,
+      branches: state.branches,
+      scopeBranchId:
+        currentUser?.role === 'admin'
+          ? effectiveBranchId
+          : currentUser?.branchId || effectiveBranchId,
+      symbol,
+      fromDate,
+      toDate,
+      detailed: reportDepth === 'detailed',
+      includeCashInvoices,
+    });
+  }, [
+    effectiveSupplier,
+    state.invoices,
+    state.vouchers,
+    state.branches,
+    currentUser,
+    effectiveBranchId,
+    symbol,
+    fromDate,
+    toDate,
+    reportDepth,
+    includeCashInvoices,
+  ]);
 
   const customerGroupTotalsData = useMemo(
     () =>
@@ -709,6 +820,34 @@ export function ReportsView() {
       .sort((a, b) => (b.customer.suspendedAt || '').localeCompare(a.customer.suspendedAt || ''));
   }, [scopedCustomers, state.branches]);
 
+  const dailyMovementReport = useMemo(
+    () =>
+      buildDailyMovementReport({
+        branches: state.branches,
+        cashboxes: state.cashboxes,
+        invoices: state.invoices,
+        vouchers: state.vouchers,
+        cashTransfers: state.cashTransfers || [],
+        fromDate,
+        toDate,
+        branchId: currentUser?.role !== 'admin' ? currentUser?.branchId || 'all' : effectiveBranchId,
+        defaultCurrency: state.settings.currency || 'YER',
+      }),
+    [
+      state.branches,
+      state.cashboxes,
+      state.invoices,
+      state.vouchers,
+      state.cashTransfers,
+      fromDate,
+      toDate,
+      effectiveBranchId,
+      currentUser?.role,
+      currentUser?.branchId,
+      state.settings.currency,
+    ]
+  );
+
   const dailyOperationsData = useMemo(() => {
     const branchNameMap = new Map(state.branches.map((b) => [b.id, b.name]));
     const branchAllowed = (brId: string) =>
@@ -1050,6 +1189,12 @@ export function ReportsView() {
         `كشف-حساب-${effectiveCustomer.code}.csv`,
         ['التاريخ', 'الفرع', 'المرجع', 'الملاحظات', 'مدين', 'دائن', 'الرصيد'],
         customerStmt.rows.map((r) => [r.date, r.branchName, r.docNumber, r.notes, r.debit, r.credit, r.balanceAfter])
+      );
+    } else if (report === 'supplier_statement' && effectiveSupplier && supplierStmt) {
+      exportToCsv(
+        `كشف-حساب-مورد-${effectiveSupplier.code}.csv`,
+        ['التاريخ', 'الفرع', 'المرجع', 'البيان', 'مدين (سداد/مرتجع)', 'دائن (مشتريات)', 'المستحق للمورد'],
+        supplierStmt.rows.map((r) => [r.date, r.branchName, r.docNumber, r.notes, r.debit, r.credit, r.balanceAfter])
       );
     } else if (report === 'overdue_customers_range') {
       exportToCsv(
@@ -1411,8 +1556,8 @@ export function ReportsView() {
   return (
     <div className="space-y-4">
       {/* Categorized + Searchable Report Selector */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5 no-print">
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-2 sm:p-3 space-y-1.5 sm:space-y-2 no-print">
+        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
           {REPORT_CATEGORIES.map((cat) => (
             <button
               key={cat.id}
@@ -1431,7 +1576,7 @@ export function ReportsView() {
                   setReport(matching[0].id);
                 }
               }}
-              className={`px-3 py-1.5 text-[11px] font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`px-2.5 py-1 text-[10.5px] sm:text-[11px] font-bold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 reportCategory === cat.id
                   ? 'bg-brand-600 text-white shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
@@ -1442,8 +1587,8 @@ export function ReportsView() {
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex-1 min-w-[240px]">
+        <div className="flex items-center gap-1.5 flex-nowrap">
+          <div className="flex-1 min-w-0">
             <AutocompleteSelect
               id="report-selector-autocomplete"
               label=""
@@ -1468,9 +1613,10 @@ export function ReportsView() {
                   const prevIdx = currentReportIdx <= 0 ? visibleReports.length - 1 : currentReportIdx - 1;
                   setReport(visibleReports[prevIdx].id);
                 }}
-                className="erp-btn h-9 px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="erp-btn h-8 sm:h-9 px-2 sm:px-3 text-[10.5px] sm:text-xs font-bold cursor-pointer whitespace-nowrap"
               >
-                التقرير السابق
+                <span className="sm:hidden">السابق</span>
+                <span className="hidden sm:inline">التقرير السابق</span>
               </button>
               <button
                 type="button"
@@ -1478,9 +1624,10 @@ export function ReportsView() {
                   const nextIdx = (currentReportIdx + 1) % visibleReports.length;
                   setReport(visibleReports[nextIdx].id);
                 }}
-                className="erp-btn h-9 px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="erp-btn h-8 sm:h-9 px-2 sm:px-3 text-[10.5px] sm:text-xs font-bold cursor-pointer whitespace-nowrap"
               >
-                التقرير التالي
+                <span className="sm:hidden">التالي</span>
+                <span className="hidden sm:inline">التقرير التالي</span>
               </button>
             </div>
           )}
@@ -1488,10 +1635,10 @@ export function ReportsView() {
       </div>
 
       {/* Filters & Actions */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-end justify-between gap-3 no-print">
-        <div className="flex flex-wrap items-end gap-3">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-2 sm:p-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-end sm:justify-between gap-1.5 sm:gap-2.5 no-print">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-end gap-1.5 sm:gap-2.5 w-full sm:w-auto">
           {currentUser.role === 'admin' && (
-            <div className="min-w-[180px]">
+            <div className="col-span-2 sm:col-span-1 sm:min-w-[180px]">
               <AutocompleteSelect
                 id="report-branch-filter"
                 label="نطاق الفرع"
@@ -1508,30 +1655,30 @@ export function ReportsView() {
           )}
           {report !== 'inventory_valuation' && report !== 'audit_log_report' && (
             <>
-              <div>
-                <label className="block text-[11px] text-slate-500 mb-1">من تاريخ</label>
+              <div className="col-span-1">
+                <label className="block text-[10px] sm:text-[11px] text-slate-500 mb-0.5">من تاريخ</label>
                 <input
                   type="date"
                   value={fromDate}
                   onChange={(e) => setFromDate(e.target.value)}
-                  className="h-9 px-2.5 text-xs num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  className="w-full h-8 sm:h-9 px-2 text-[11px] sm:text-xs num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md sm:rounded-lg"
                 />
               </div>
-              <div>
-                <label className="block text-[11px] text-slate-500 mb-1">إلى تاريخ</label>
+              <div className="col-span-1">
+                <label className="block text-[10px] sm:text-[11px] text-slate-500 mb-0.5">إلى تاريخ</label>
                 <input
                   type="date"
                   value={toDate}
                   onChange={(e) => setToDate(e.target.value)}
-                  className="h-9 px-2.5 text-xs num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  className="w-full h-8 sm:h-9 px-2 text-[11px] sm:text-xs num bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md sm:rounded-lg"
                 />
               </div>
             </>
           )}
 
           {report === 'customer_statement' ? (
-            <div className="flex flex-wrap items-end gap-2">
-              <div className="w-64">
+            <div className="col-span-2 sm:col-span-1 flex items-end gap-1.5 w-full sm:w-auto">
+              <div className="flex-1 sm:w-64 min-w-0">
                 <AutocompleteSelect
                   id="rpt-customer"
                   label="العميل"
@@ -1552,16 +1699,43 @@ export function ReportsView() {
                 <button
                   type="button"
                   onClick={() => jumpToRecord({ nav: 'customer_map', recordId: effectiveCustomer.id })}
-                  className="h-9 px-3 rounded-lg border border-brand-300 dark:border-emerald-800 bg-brand-50 dark:bg-emerald-950/30 text-brand-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 sm:h-9 px-2 sm:px-3 rounded-md sm:rounded-lg border border-brand-300 dark:border-emerald-800 bg-brand-50 dark:bg-emerald-950/30 text-brand-700 dark:text-emerald-300 text-[10.5px] sm:text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <MapPin className="w-3.5 h-3.5" />
-                  <span>موقعه على الخريطة</span>
+                  <span className="sm:hidden">الخريطة</span>
+                  <span className="hidden sm:inline">موقعه على الخريطة</span>
                 </button>
               )}
             </div>
-          ) : (
-            <div className="flex flex-wrap items-end gap-2" data-testid="reports-global-customer-filter">
-              <div className="w-60">
+          ) : report === 'supplier_statement' ? (
+            <div className="col-span-2 sm:col-span-1 w-full sm:w-64">
+              <AutocompleteSelect
+                id="rpt-supplier"
+                label="المورد"
+                placeholder="اختر أو ابحث عن المورد..."
+                options={scopedSuppliers.map((s) => ({
+                  id: s.id,
+                  label: s.name,
+                  sublabel: s.phone || s.code,
+                  rightText: formatMoney(s.balance, symbol),
+                }))}
+                value={effectiveSupplier?.id ?? ''}
+                onChange={(id) => setSelectedSupplierId(id)}
+              />
+            </div>
+          ) : [
+              'daily_movement',
+              'daily_sales',
+              'top_items_customers',
+              'group_balances_summary',
+              'customer_aging',
+              'overdue_customers_range',
+              'region_customers',
+              'invoices_vouchers_overview',
+              'audit_log_report',
+            ].includes(report) ? (
+            <div className="col-span-2 sm:col-span-1 flex items-end gap-1.5 w-full sm:w-auto" data-testid="reports-global-customer-filter">
+              <div className="flex-1 sm:w-60 min-w-0">
                 <AutocompleteSelect
                   id="rpt-global-customer"
                   label="ربط التقرير بعميل محدد (اختياري)"
@@ -1611,7 +1785,7 @@ export function ReportsView() {
                 </>
               )}
             </div>
-          )}
+          ) : null}
 
           {report === 'cashbox_statement' && (
             <div className="w-56">
@@ -1699,58 +1873,104 @@ export function ReportsView() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center p-0.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-xs">
+        <div className="flex items-center justify-between sm:justify-end gap-1 sm:gap-2 overflow-x-auto flex-nowrap pt-1 sm:pt-0 border-t border-slate-100 dark:border-slate-800 sm:border-t-0">
+          <div className="flex items-center p-0.5 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-[10.5px] sm:text-xs shrink-0">
             <button
               type="button"
               data-testid="reports-depth-summary"
               onClick={() => setReportDepth('summary')}
-              className={`h-8 px-2.5 rounded-md font-semibold cursor-pointer transition-colors ${
+              className={`h-7 sm:h-8 px-2 sm:px-2.5 rounded font-semibold cursor-pointer transition-colors whitespace-nowrap ${
                 reportDepth === 'summary'
-                  ? 'bg-brand-600 text-white'
+                  ? 'bg-[#0f3b6f] text-white'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
               }`}
             >
-              تقرير إجمالي
+              إجمالي
             </button>
             <button
               type="button"
               data-testid="reports-depth-detailed"
               onClick={() => setReportDepth('detailed')}
-              className={`h-8 px-2.5 rounded-md font-semibold cursor-pointer transition-colors ${
+              className={`h-7 sm:h-8 px-2 sm:px-2.5 rounded font-semibold cursor-pointer transition-colors whitespace-nowrap ${
                 reportDepth === 'detailed'
-                  ? 'bg-brand-600 text-white'
+                  ? 'bg-[#0f3b6f] text-white'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
               }`}
             >
-              تقرير تفصيلي
+              تفصيلي
             </button>
+            {(report === 'customer_statement' || report === 'supplier_statement') && (
+              <button
+                type="button"
+                data-testid="reports-depth-items"
+                onClick={() => setReportDepth('items')}
+                className={`h-7 sm:h-8 px-2 sm:px-2.5 rounded font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  reportDepth === 'items'
+                    ? 'bg-[#0f3b6f] text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                أصناف
+              </button>
+            )}
           </div>
-          {canExportReports && (
+          <div className="flex items-center gap-1 shrink-0">
+            {canExportReports && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="inline-flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-3 text-[10.5px] sm:text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-md sm:rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="sm:hidden">CSV</span>
+                <span className="hidden sm:inline">تصدير CSV</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleExportCsv}
-              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              onClick={() => setCustomizerOpen(true)}
+              data-testid="report-customize-columns-btn"
+              className="inline-flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-3 text-[10.5px] sm:text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-md sm:rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>تصدير CSV</span>
+              <Columns3 className="w-3.5 h-3.5 text-brand-600 dark:text-emerald-400" />
+              <span className="sm:hidden">أعمدة</span>
+              <span className="hidden sm:inline">تخصيص الطباعة والأعمدة</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-semibold bg-brand-600 hover:bg-brand-700 text-white rounded-lg cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>طباعة</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1 h-8 sm:h-9 px-2.5 sm:px-3 text-[10.5px] sm:text-xs font-semibold bg-brand-600 hover:bg-brand-700 text-white rounded-md sm:rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>طباعة</span>
+            </button>
+          </div>
         </div>
       </div>
 
+      {/* Dynamic Print Page Size / Orientation Style */}
+      <style>{`@media print { @page { size: ${
+        reportPrintPrefs.paper === 'thermal58'
+          ? '58mm auto'
+          : reportPrintPrefs.paper === 'thermal80'
+            ? '80mm auto'
+            : reportPrintPrefs.paper === 'a5'
+              ? `A5 ${reportPrintPrefs.orientation}`
+              : `A4 ${reportPrintPrefs.orientation}`
+      }; margin: 8mm; } }`}</style>
+
       {/* Report Body */}
-      <div className="report-print-root bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        {/* Centered-Logo Print Header (Branch Name Only below logo) */}
-        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-col items-center text-center gap-1">
+      <div
+        className={`report-print-root bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden ${
+          reportPrintPrefs.fontScale === 'sm'
+            ? 'text-[11px]'
+            : reportPrintPrefs.fontScale === 'lg'
+              ? 'text-[13.5px]'
+              : ''
+        }`}
+      >
+        {/* Centered-Logo Print Header (Print-Only: hidden on screen before printing) */}
+        <div className="hidden print:flex px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex-col items-center text-center gap-1">
           <img
             src={printHeader.logoUrl}
             alt={printHeader.branchName || printHeader.companyName}
@@ -1833,7 +2053,7 @@ export function ReportsView() {
               </div>
             </div>
             {reportDepth === 'summary' ? (
-              <div className="p-5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs pb-28 lg:pb-5">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                   <div className="text-slate-500">عدد الحركات بالفترة</div>
                   <div className="text-lg font-bold num mt-1">{customerStmt.rows.length}</div>
@@ -1857,8 +2077,108 @@ export function ReportsView() {
                   </div>
                 </div>
               </div>
+            ) : reportDepth === 'items' ? (
+              (() => {
+                const branchScope = currentUser?.role === 'admin' ? effectiveBranchId : currentUser?.branchId || effectiveBranchId;
+                const itemRows = state.invoices
+                  .filter(
+                    (inv) =>
+                      inv.partyId === effectiveCustomer.id &&
+                      (inv.type === 'sale' || inv.type === 'sale_return') &&
+                      inv.status !== 'cancelled' &&
+                      inv.status !== 'void' &&
+                      inv.status !== 'draft' &&
+                      (branchScope === 'all' || inv.branchId === branchScope) &&
+                      (includeCashInvoices || inv.paymentMethod !== 'cash') &&
+                      (!fromDate || inv.date >= fromDate) &&
+                      (!toDate || inv.date <= toDate)
+                  )
+                  .sort((a, b) => a.date.localeCompare(b.date) || a.invoiceNumber.localeCompare(b.invoiceNumber))
+                  .flatMap((inv) =>
+                    (inv.lines || []).map((ln) => ({
+                      key: `${inv.id}-${ln.id}`,
+                      invId: inv.id,
+                      date: inv.date,
+                      invoiceNumber: inv.invoiceNumber,
+                      isReturn: inv.type === 'sale_return',
+                      itemName: ln.itemName,
+                      unit: ln.unitName || ln.unit,
+                      quantity: ln.quantity,
+                      unitPrice: ln.unitPrice,
+                      lineTotal: ln.lineTotal,
+                      paymentMethod: inv.paymentMethod,
+                    }))
+                  );
+                const totalQty = itemRows.reduce((s, r) => s + (r.isReturn ? -r.quantity : r.quantity), 0);
+                const totalVal = itemRows.reduce((s, r) => s + (r.isReturn ? -r.lineTotal : r.lineTotal), 0);
+                return (
+                  <div className="overflow-x-auto pb-28 lg:pb-0" data-testid="customer-statement-items-table">
+                    <table className="w-full text-xs">
+                      <thead className="bg-[#1b59a3] text-white">
+                        <tr>
+                          <th className="text-right py-2 px-3 font-semibold">التاريخ</th>
+                          <th className="text-right py-2 px-3 font-semibold">الفاتورة</th>
+                          <th className="text-right py-2 px-3 font-semibold">الصنف</th>
+                          <th className="text-center py-2 px-2 font-semibold">الكمية</th>
+                          <th className="text-left py-2 px-3 font-semibold">السعر</th>
+                          <th className="text-left py-2 px-3 font-semibold">الإجمالي</th>
+                          <th className="text-center py-2 px-2 font-semibold no-print">إجراء</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {itemRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-400">
+                              لا توجد أصناف فواتير ضمن هذه الفترة.
+                            </td>
+                          </tr>
+                        ) : (
+                          itemRows.map((ir) => (
+                            <tr key={ir.key} className={ir.isReturn ? 'bg-rose-50/40 dark:bg-rose-950/15' : ''}>
+                              <td className="py-1.5 px-3 num text-slate-500 whitespace-nowrap">{ir.date}</td>
+                              <td className="py-1.5 px-3 font-mono whitespace-nowrap">
+                                {ir.invoiceNumber}
+                                {ir.paymentMethod === 'cash' && <span className="mr-1 text-[9.5px] text-emerald-700 font-sans">(نقدي)</span>}
+                              </td>
+                              <td className="py-1.5 px-3 font-semibold">
+                                {ir.isReturn && <span className="text-rose-600 ml-1">[مرتجع]</span>}
+                                {ir.itemName}
+                              </td>
+                              <td className="py-1.5 px-2 text-center num whitespace-nowrap">
+                                {ir.quantity} <span className="text-slate-400">{ir.unit}</span>
+                              </td>
+                              <td className="py-1.5 px-3 text-left num whitespace-nowrap">{formatMoney(ir.unitPrice, symbol)}</td>
+                              <td className="py-1.5 px-3 text-left num font-bold whitespace-nowrap">{formatMoney(ir.lineTotal, symbol)}</td>
+                              <td className="py-1.5 px-2 text-center no-print">
+                                <button
+                                  type="button"
+                                  data-testid={`stmt-item-view-${ir.invoiceNumber}`}
+                                  onClick={() => setDrillDownTarget({ docType: 'invoice', docId: ir.invId, docNumber: ir.invoiceNumber })}
+                                  className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  <span>عرض</span>
+                                </button>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                      <tfoot className="bg-slate-50 dark:bg-slate-800/60 font-bold">
+                        <tr>
+                          <td colSpan={3} className="py-2 px-3">صافي الأصناف ({itemRows.length} سطر)</td>
+                          <td className="py-2 px-2 text-center num">{totalQty}</td>
+                          <td className="py-2 px-3" />
+                          <td className="py-2 px-3 text-left num">{formatMoney(totalVal, symbol)}</td>
+                          <td className="no-print" />
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                );
+              })()
             ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto pb-28 lg:pb-0">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
                   <tr>
@@ -1869,33 +2189,64 @@ export function ReportsView() {
                     <th className="text-left py-2 px-3 font-medium">مدين (عليه)</th>
                     <th className="text-left py-2 px-3 font-medium">دائن (له)</th>
                     <th className="text-left py-2 px-3 font-medium">الرصيد التراكمي</th>
+                    <th className="text-center py-2 px-2 font-medium no-print">إجراء</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {customerStmt.rows.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                      <td colSpan={8} className="py-8 text-center text-slate-400">
                         لا توجد حركات خلال هذه الفترة.
                       </td>
                     </tr>
                   ) : (
-                    customerStmt.rows.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-1.5 px-3 num text-slate-500 whitespace-nowrap">{r.date}</td>
-                        <td className="py-1.5 px-3 text-slate-500 whitespace-nowrap">{r.branchName}</td>
-                        <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.docNumber}</td>
-                        <td className="py-1.5 px-3">{r.notes}</td>
-                        <td className="py-1.5 px-3 text-left num">
-                          {r.debit > 0 ? formatMoney(r.debit, symbol) : '—'}
-                        </td>
-                        <td className="py-1.5 px-3 text-left num text-emerald-700 dark:text-emerald-400">
-                          {r.credit > 0 ? formatMoney(r.credit, symbol) : '—'}
-                        </td>
-                        <td className="py-1.5 px-3 text-left num font-semibold">
-                          {formatMoney(r.balanceAfter, symbol)}
-                        </td>
-                      </tr>
-                    ))
+                    customerStmt.rows.map((r) => {
+                      const canDrill = r.docKind !== 'opening';
+                      const drillType: DrillDownTarget['docType'] =
+                        r.docKind === 'voucher' ? 'voucher' : r.docKind === 'journal' ? 'journal_entry' : 'invoice';
+                      const rawId =
+                        r.docKind === 'voucher'
+                          ? r.id.replace(/^vch-/, '')
+                          : r.docKind === 'cash_invoice'
+                            ? r.id.replace(/^inv-cash-/, '')
+                            : r.docKind === 'invoice' || r.docKind === 'return'
+                              ? r.id.replace(/^inv-/, '')
+                              : undefined;
+                      return (
+                        <tr key={r.id}>
+                          <td className="py-1.5 px-3 num text-slate-500 whitespace-nowrap">{r.date}</td>
+                          <td className="py-1.5 px-3 text-slate-500 whitespace-nowrap">{r.branchName}</td>
+                          <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.docNumber}</td>
+                          <td className="py-1.5 px-3">{r.notes}</td>
+                          <td className="py-1.5 px-3 text-left num">
+                            {r.debit > 0 ? formatMoney(r.debit, symbol) : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 text-left num text-emerald-700 dark:text-emerald-400">
+                            {r.credit > 0 ? formatMoney(r.credit, symbol) : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 text-left num font-semibold">
+                            {formatMoney(r.balanceAfter, symbol)}
+                          </td>
+                          <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
+                            {canDrill ? (
+                              <button
+                                type="button"
+                                data-testid={`stmt-row-view-${r.docNumber}`}
+                                onClick={() =>
+                                  setDrillDownTarget({ docType: drillType, docId: rawId, docNumber: r.docNumber })
+                                }
+                                className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>عرض</span>
+                              </button>
+                            ) : (
+                              <span className="text-slate-300">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
                 <tfoot className="bg-slate-50 dark:bg-slate-800/60 font-bold">
@@ -1912,13 +2263,633 @@ export function ReportsView() {
                     <td className="py-2 px-3 text-left num">
                       {formatMoney(customerStmt.closingBalance, symbol)}
                     </td>
+                    <td className="no-print" />
                   </tr>
                 </tfoot>
               </table>
             </div>
             )}
+            {/* Pinned Colored Mobile Bottom Balance Bar */}
+            <div
+              data-testid="statement-pinned-bottom-bar"
+              className="lg:hidden fixed bottom-13 inset-x-0 z-20 bg-white dark:bg-slate-900 border-t-2 border-[#0f3b6f] shadow-[0_-4px_14px_rgba(15,59,111,0.12)] grid grid-cols-4 text-center no-print"
+            >
+              <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800">
+                <div className="text-[9.5px] font-semibold text-slate-500">افتتاحي</div>
+                <div className="text-[11px] font-bold num text-slate-800 dark:text-slate-100 truncate">
+                  {formatMoney(customerStmt.openingBalance, '')}
+                </div>
+              </div>
+              <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800 bg-emerald-50/70 dark:bg-emerald-950/30">
+                <div className="text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-400">دائن (له)</div>
+                <div className="text-[11px] font-bold num text-emerald-700 dark:text-emerald-300 truncate">
+                  {formatMoney(customerStmt.totalCredit, '')}
+                </div>
+              </div>
+              <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800 bg-rose-50/70 dark:bg-rose-950/30">
+                <div className="text-[9.5px] font-semibold text-rose-700 dark:text-rose-400">مدين (عليه)</div>
+                <div className="text-[11px] font-bold num text-rose-700 dark:text-rose-300 truncate">
+                  {formatMoney(customerStmt.totalDebit, '')}
+                </div>
+              </div>
+              <div
+                className={`py-1.5 px-1 ${
+                  customerStmt.closingBalance > 0
+                    ? 'bg-rose-600 text-white'
+                    : customerStmt.closingBalance < 0
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-[#0f3b6f] text-white'
+                }`}
+              >
+                <div className="text-[9.5px] font-semibold opacity-90">
+                  {customerStmt.closingBalance > 0 ? 'عليكم' : customerStmt.closingBalance < 0 ? 'لكم' : 'الرصيد'}
+                </div>
+                <div className="text-[11px] font-extrabold num truncate">
+                  {formatMoney(Math.abs(customerStmt.closingBalance), '')}
+                </div>
+              </div>
+            </div>
           </div>
         )}
+        {report === 'customer_statement' && !effectiveCustomer && (
+          <div className="p-8 text-center text-xs text-slate-400">
+            لا يوجد عملاء مسجلون في هذا الفرع بعد — أضف عميلاً لعرض كشف حسابه التفصيلي أو التجميعي.
+          </div>
+        )}
+
+        {/* Supplier Statement (Detailed / Summary) */}
+        {report === 'supplier_statement' && (
+          effectiveSupplier && supplierStmt ? (
+            <div data-testid="supplier-statement-report">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-display font-bold">
+                    كشف حساب المورد: {effectiveSupplier.name}
+                  </h2>
+                  <p className="text-[11px] text-slate-500 mt-0.5 num">
+                    {effectiveSupplier.code ? `رقم: ${effectiveSupplier.code} · ` : ''}
+                    {effectiveSupplier.phone ? `${effectiveSupplier.phone} · ` : ''}
+                    الفترة: {fromDate} إلى {toDate} · الرصيد الافتتاحي:{' '}
+                    {formatMoney(supplierStmt.openingBalance, symbol)}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-left text-xs num">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-sans text-slate-600 dark:text-slate-300 cursor-pointer no-print">
+                    <input
+                      type="checkbox"
+                      checked={includeCashInvoices}
+                      onChange={(e) => setIncludeCashInvoices(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    <span>إظهار الفواتير النقدية</span>
+                  </label>
+                  <div>
+                    <div className="text-[10px] text-slate-500">المستحق للمورد</div>
+                    <div className="text-sm font-bold text-brand-700 dark:text-emerald-400">
+                      {formatMoney(supplierStmt.closingBalance, symbol)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              {reportDepth === 'summary' ? (
+                <div className="p-4 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs pb-28 lg:pb-4">
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-slate-500">عدد الحركات</div>
+                    <div className="text-base font-bold num mt-0.5">{supplierStmt.rows.length}</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-slate-500">المشتريات (دائن له)</div>
+                    <div className="text-base font-bold num mt-0.5">
+                      {formatMoney(supplierStmt.totalCredit, symbol)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900">
+                    <div className="text-emerald-700 dark:text-emerald-400">السداد والمرتجع (مدين)</div>
+                    <div className="text-base font-bold num text-emerald-700 dark:text-emerald-300 mt-0.5">
+                      {formatMoney(supplierStmt.totalDebit, symbol)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-brand-50 dark:bg-brand-950/30 border border-brand-200 dark:border-brand-900">
+                    <div className="text-brand-700 dark:text-brand-300">الرصيد المستحق له</div>
+                    <div className="text-base font-bold num text-brand-700 dark:text-brand-200 mt-0.5">
+                      {formatMoney(supplierStmt.closingBalance, symbol)}
+                    </div>
+                  </div>
+                </div>
+              ) : reportDepth === 'items' ? (
+                (() => {
+                  const branchScope = currentUser?.role === 'admin' ? effectiveBranchId : currentUser?.branchId || effectiveBranchId;
+                  const itemRows = state.invoices
+                    .filter(
+                      (inv) =>
+                        inv.partyId === effectiveSupplier.id &&
+                        (inv.type === 'purchase' || inv.type === 'purchase_return') &&
+                        inv.status !== 'cancelled' &&
+                        inv.status !== 'void' &&
+                        inv.status !== 'draft' &&
+                        (branchScope === 'all' || inv.branchId === branchScope) &&
+                        (includeCashInvoices || inv.paymentMethod !== 'cash') &&
+                        (!fromDate || inv.date >= fromDate) &&
+                        (!toDate || inv.date <= toDate)
+                    )
+                    .sort((a, b) => a.date.localeCompare(b.date) || a.invoiceNumber.localeCompare(b.invoiceNumber))
+                    .flatMap((inv) =>
+                      (inv.lines || []).map((ln) => ({
+                        key: `${inv.id}-${ln.id}`,
+                        invId: inv.id,
+                        date: inv.date,
+                        invoiceNumber: inv.invoiceNumber,
+                        isReturn: inv.type === 'purchase_return',
+                        itemName: ln.itemName,
+                        unit: ln.unitName || ln.unit,
+                        quantity: ln.quantity,
+                        unitPrice: ln.unitPrice,
+                        lineTotal: ln.lineTotal,
+                        paymentMethod: inv.paymentMethod,
+                      }))
+                    );
+                  const totalQty = itemRows.reduce((s, r) => s + (r.isReturn ? -r.quantity : r.quantity), 0);
+                  const totalVal = itemRows.reduce((s, r) => s + (r.isReturn ? -r.lineTotal : r.lineTotal), 0);
+                  return (
+                    <div className="overflow-x-auto pb-28 lg:pb-0">
+                      <table className="w-full text-xs">
+                        <thead className="bg-[#1b59a3] text-white">
+                          <tr>
+                            <th className="text-right py-2 px-3 font-semibold">التاريخ</th>
+                            <th className="text-right py-2 px-3 font-semibold">الفاتورة</th>
+                            <th className="text-right py-2 px-3 font-semibold">الصنف</th>
+                            <th className="text-center py-2 px-2 font-semibold">الكمية</th>
+                            <th className="text-left py-2 px-3 font-semibold">السعر</th>
+                            <th className="text-left py-2 px-3 font-semibold">الإجمالي</th>
+                            <th className="text-center py-2 px-2 font-semibold no-print">إجراء</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {itemRows.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="py-8 text-center text-slate-400">
+                                لا توجد أصناف مشتريات ضمن هذه الفترة.
+                              </td>
+                            </tr>
+                          ) : (
+                            itemRows.map((ir) => (
+                              <tr key={ir.key} className={ir.isReturn ? 'bg-rose-50/40 dark:bg-rose-950/15' : ''}>
+                                <td className="py-1.5 px-3 num text-slate-500 whitespace-nowrap">{ir.date}</td>
+                                <td className="py-1.5 px-3 font-mono whitespace-nowrap">{ir.invoiceNumber}</td>
+                                <td className="py-1.5 px-3 font-semibold">
+                                  {ir.isReturn && <span className="text-rose-600 ml-1">[مرتجع]</span>}
+                                  {ir.itemName}
+                                </td>
+                                <td className="py-1.5 px-2 text-center num whitespace-nowrap">
+                                  {ir.quantity} <span className="text-slate-400">{ir.unit}</span>
+                                </td>
+                                <td className="py-1.5 px-3 text-left num whitespace-nowrap">{formatMoney(ir.unitPrice, symbol)}</td>
+                                <td className="py-1.5 px-3 text-left num font-bold whitespace-nowrap">{formatMoney(ir.lineTotal, symbol)}</td>
+                                <td className="py-1.5 px-2 text-center no-print">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDrillDownTarget({ docType: 'invoice', docId: ir.invId, docNumber: ir.invoiceNumber })}
+                                    className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>عرض</span>
+                                  </button>
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                        <tfoot className="bg-slate-50 dark:bg-slate-800/70 font-bold">
+                          <tr>
+                            <td colSpan={3} className="py-2 px-3">صافي الأصناف ({itemRows.length} سطر)</td>
+                            <td className="py-2 px-2 text-center num">{totalQty}</td>
+                            <td />
+                            <td className="py-2 px-3 text-left num">{formatMoney(totalVal, symbol)}</td>
+                            <td className="no-print" />
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="overflow-x-auto pb-28 lg:pb-0">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
+                      <tr>
+                        <th className="text-right py-2 px-3 font-medium">التاريخ</th>
+                        <th className="text-right py-2 px-3 font-medium">الفرع</th>
+                        <th className="text-right py-2 px-3 font-medium">المرجع</th>
+                        <th className="text-right py-2 px-3 font-medium">البيان (الأصناف والملاحظات)</th>
+                        <th className="text-left py-2 px-3 font-medium">مدين (سداد/مرتجع)</th>
+                        <th className="text-left py-2 px-3 font-medium">دائن (مشتريات له)</th>
+                        <th className="text-left py-2 px-3 font-medium">المستحق التراكمي</th>
+                        <th className="text-center py-2 px-2 font-medium no-print">إجراء</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {supplierStmt.rows.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            لا توجد حركات للمورد ضمن هذه الفترة.
+                          </td>
+                        </tr>
+                      ) : (
+                        supplierStmt.rows.map((r) => {
+                          const canDrill = r.docKind !== 'opening';
+                          const drillType: DrillDownTarget['docType'] = r.docKind === 'voucher' ? 'voucher' : 'invoice';
+                          const rawId =
+                            r.docKind === 'voucher'
+                              ? r.id.replace(/^sup-vch-/, '')
+                              : r.docKind === 'cash_invoice'
+                                ? r.id.replace(/^sup-cash-/, '')
+                                : r.id.replace(/^sup-inv-/, '');
+                          return (
+                            <tr key={r.id}>
+                              <td className="py-1.5 px-3 num text-slate-500 whitespace-nowrap">{r.date}</td>
+                              <td className="py-1.5 px-3 text-slate-500 whitespace-nowrap">{r.branchName}</td>
+                              <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.docNumber}</td>
+                              <td className="py-1.5 px-3">{r.notes}</td>
+                              <td className="py-1.5 px-3 text-left num text-emerald-700 dark:text-emerald-400">
+                                {r.debit > 0 ? formatMoney(r.debit, symbol) : '—'}
+                              </td>
+                              <td className="py-1.5 px-3 text-left num">
+                                {r.credit > 0 ? formatMoney(r.credit, symbol) : '—'}
+                              </td>
+                              <td className="py-1.5 px-3 text-left num font-bold">
+                                {formatMoney(r.balanceAfter, symbol)}
+                              </td>
+                              <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
+                                {canDrill ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDrillDownTarget({ docType: drillType, docId: rawId, docNumber: r.docNumber })}
+                                    className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>عرض</span>
+                                  </button>
+                                ) : (
+                                  <span className="text-slate-300">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                    <tfoot className="bg-slate-50 dark:bg-slate-800/70 font-bold border-t border-slate-200 dark:border-slate-700">
+                      <tr>
+                        <td colSpan={4} className="py-2 px-3">الإجمالي</td>
+                        <td className="py-2 px-3 text-left num">{formatMoney(supplierStmt.totalDebit, symbol)}</td>
+                        <td className="py-2 px-3 text-left num">{formatMoney(supplierStmt.totalCredit, symbol)}</td>
+                        <td className="py-2 px-3 text-left num">{formatMoney(supplierStmt.closingBalance, symbol)}</td>
+                        <td className="no-print" />
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              )}
+              <div className="lg:hidden fixed bottom-13 inset-x-0 z-20 bg-white dark:bg-slate-900 border-t-2 border-[#0f3b6f] shadow-[0_-4px_14px_rgba(15,59,111,0.12)] grid grid-cols-4 text-center no-print">
+                <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800">
+                  <div className="text-[9.5px] font-semibold text-slate-500">افتتاحي</div>
+                  <div className="text-[11px] font-bold num text-slate-800 dark:text-slate-100 truncate">
+                    {formatMoney(supplierStmt.openingBalance, '')}
+                  </div>
+                </div>
+                <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800 bg-rose-50/70 dark:bg-rose-950/30">
+                  <div className="text-[9.5px] font-semibold text-rose-700 dark:text-rose-400">دائن (له)</div>
+                  <div className="text-[11px] font-bold num text-rose-700 dark:text-rose-300 truncate">
+                    {formatMoney(supplierStmt.totalCredit, '')}
+                  </div>
+                </div>
+                <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800 bg-emerald-50/70 dark:bg-emerald-950/30">
+                  <div className="text-[9.5px] font-semibold text-emerald-700 dark:text-emerald-400">مدين (سداد)</div>
+                  <div className="text-[11px] font-bold num text-emerald-700 dark:text-emerald-300 truncate">
+                    {formatMoney(supplierStmt.totalDebit, '')}
+                  </div>
+                </div>
+                <div className={`py-1.5 px-1 ${supplierStmt.closingBalance > 0 ? 'bg-amber-600 text-white' : 'bg-emerald-600 text-white'}`}>
+                  <div className="text-[9.5px] font-semibold opacity-90">{supplierStmt.closingBalance > 0 ? 'مستحق له' : 'رصيد'}</div>
+                  <div className="text-[11px] font-extrabold num truncate">{formatMoney(Math.abs(supplierStmt.closingBalance), '')}</div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="p-8 text-center text-xs text-slate-400">لا يوجد موردون مسجلون في هذا الفرع.</div>
+          )
+        )}
+
+        {/* Interactive Reconciled Daily Movement Report (5 Distinct Sections) */}
+        {report === 'daily_movement' && (() => {
+          const allDmRows = [
+            ...dailyMovementReport.cashInflows,
+            ...dailyMovementReport.cashOutflows,
+            ...dailyMovementReport.creditMovements,
+          ];
+          const currencies = Array.from(new Set(allDmRows.map((r) => r.currency).filter(Boolean)));
+          const users = Array.from(new Set(allDmRows.map((r) => r.userName).filter(Boolean))) as string[];
+          const matchesDm = (r: (typeof allDmRows)[number]) =>
+            (dmOpType === 'all' || r.category === dmOpType) &&
+            (dmCurrency === 'all' || r.currency === dmCurrency) &&
+            (dmUser === 'all' || r.userName === dmUser);
+
+          const filteredInflows = dailyMovementReport.cashInflows.filter(matchesDm);
+          const filteredOutflows = dailyMovementReport.cashOutflows.filter(matchesDm);
+          const filteredCredit = dailyMovementReport.creditMovements.filter(matchesDm);
+          const filteredTotalIn = filteredInflows.reduce((s, r) => s + r.amount, 0);
+          const filteredTotalOut = filteredOutflows.reduce((s, r) => s + r.amount, 0);
+
+          // Compute qty in / qty out for posted invoices in range
+          const branchScope = currentUser?.role !== 'admin' ? currentUser?.branchId || 'all' : effectiveBranchId;
+          let qtyInTotal = 0;
+          let qtyOutTotal = 0;
+          for (const inv of state.invoices) {
+            if (inv.status === 'cancelled' || inv.status === 'void' || inv.status === 'draft') continue;
+            if (branchScope !== 'all' && inv.branchId !== branchScope) continue;
+            if (fromDate && inv.date < fromDate) continue;
+            if (toDate && inv.date > toDate) continue;
+            if (dmUser !== 'all' && inv.createdByName !== dmUser) continue;
+            const q = (inv.lines || []).reduce((s, l) => s + (Number(l.quantity) || 0), 0);
+            if (inv.type === 'purchase' || inv.type === 'sale_return') qtyInTotal += q;
+            else qtyOutTotal += q;
+          }
+
+          const openDmDrill = (r: (typeof allDmRows)[number]) => {
+            if (r.targetNav === 'vouchers') {
+              setDrillDownTarget({ docType: 'voucher', docId: r.targetRecordId, docNumber: r.docNumber });
+            } else if (
+              r.targetNav === 'sales' ||
+              r.targetNav === 'sales_return' ||
+              r.targetNav === 'purchases' ||
+              r.targetNav === 'purchases_return'
+            ) {
+              setDrillDownTarget({ docType: 'invoice', docId: r.targetRecordId, docNumber: r.docNumber });
+            } else {
+              jumpToRecord({ nav: r.targetNav, recordId: r.targetRecordId, branchId: r.branchId });
+            }
+          };
+
+          return (
+          <div className="p-2 sm:p-3 space-y-2 text-xs pb-28 lg:pb-3" data-testid="daily-movement-report">
+            {/* Compact Filter Bar (Operation Type & Currency side-by-side / Branch User below on mobile) */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-1.5 sm:p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 no-print">
+              <label className="block col-span-1">
+                <span className="text-[10px] sm:text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">نوع العملية</span>
+                <select
+                  value={dmOpType}
+                  onChange={(e) => setDmOpType(e.target.value)}
+                  data-testid="dm-filter-optype"
+                  className="w-full mt-0.5 h-8 px-1.5 sm:px-2 text-[11px] sm:text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                >
+                  <option value="all">الكل</option>
+                  <option value="sale_cash">فاتورة مبيعات نقدية</option>
+                  <option value="sale_credit">فاتورة مبيعات آجلة</option>
+                  <option value="purchase_cash">فاتورة مشتريات نقدية</option>
+                  <option value="purchase_credit">فاتورة مشتريات آجلة</option>
+                  <option value="sale_return_cash">مردود مبيعات نقدي</option>
+                  <option value="sale_return_credit">مردود مبيعات آجل</option>
+                  <option value="purchase_return_cash">مردود مشتريات نقدي</option>
+                  <option value="purchase_return_credit">مردود مشتريات آجل</option>
+                  <option value="receipt_voucher">سند قبض</option>
+                  <option value="payment_voucher">سند صرف</option>
+                  <option value="expense">مصروف عام</option>
+                  <option value="worker_expense">خرجية / راتب موظف</option>
+                  <option value="cash_transfer_in">تحويل نقدي وارد</option>
+                  <option value="cash_transfer_out">تحويل نقدي صادر</option>
+                </select>
+              </label>
+              <label className="block col-span-1">
+                <span className="text-[10px] sm:text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">العملة</span>
+                <select
+                  value={dmCurrency}
+                  onChange={(e) => setDmCurrency(e.target.value)}
+                  data-testid="dm-filter-currency"
+                  className="w-full mt-0.5 h-8 px-1.5 sm:px-2 text-[11px] sm:text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                >
+                  <option value="all">الكل</option>
+                  {currencies.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="block col-span-2 sm:col-span-1">
+                <span className="text-[10px] sm:text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">مستخدم الفرع</span>
+                <select
+                  value={dmUser}
+                  onChange={(e) => setDmUser(e.target.value)}
+                  data-testid="dm-filter-user"
+                  className="w-full mt-0.5 h-8 px-1.5 sm:px-2 text-[11px] sm:text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md"
+                >
+                  <option value="all">الكل</option>
+                  {users.map((u) => (
+                    <option key={u} value={u}>{u}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* Summary KPI Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-1.5">
+              <div className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
+                <div className="text-[10.5px] text-slate-500">الرصيد الافتتاحي</div>
+                <div className="font-mono font-bold text-sm mt-0.5">{formatMoney(dailyMovementReport.totals.openingBalance, symbol)}</div>
+              </div>
+              <div className="p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30">
+                <div className="text-[10.5px] text-emerald-700 dark:text-emerald-300">المقبوضات (الداخل)</div>
+                <div className="font-mono font-bold text-sm text-emerald-800 dark:text-emerald-200 mt-0.5">{formatMoney(filteredTotalIn, symbol)}</div>
+              </div>
+              <div className="p-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30">
+                <div className="text-[10.5px] text-rose-700 dark:text-rose-300">المدفوعات (الخارج)</div>
+                <div className="font-mono font-bold text-sm text-rose-800 dark:text-rose-200 mt-0.5">{formatMoney(filteredTotalOut, symbol)}</div>
+              </div>
+              <div className="p-2.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30">
+                <div className="text-[10.5px] text-sky-700 dark:text-sky-300">صافي حركة اليوم</div>
+                <div className="font-mono font-bold text-sm text-sky-800 dark:text-sky-200 mt-0.5">{formatMoney(filteredTotalIn - filteredTotalOut, symbol)}</div>
+              </div>
+              <div className="p-2.5 rounded-lg border border-brand-300 dark:border-brand-700 bg-brand-50 dark:bg-brand-950/40 col-span-2 lg:col-span-1">
+                <div className="text-[10.5px] font-bold text-brand-800 dark:text-brand-200">الرصيد الختامي الفعلي</div>
+                <div className="font-mono font-extrabold text-sm text-brand-900 dark:text-white mt-0.5">{formatMoney(dailyMovementReport.totals.closingBalance, symbol)}</div>
+              </div>
+            </div>
+
+            {/* 1. Opening & Closing Balances per Cashbox & Currency */}
+            <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+              <div className="px-3 py-1.5 bg-[#1b59a3] text-white font-bold text-[11.5px]">
+                1) الرصيد الافتتاحي والختامي لكل صندوق وعملة
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px]">
+                  <thead className="bg-slate-50 dark:bg-slate-900 text-slate-600">
+                    <tr>
+                      <th className="py-1.5 px-2 text-right">الصندوق</th>
+                      <th className="py-1.5 px-2 text-right">الفرع</th>
+                      <th className="py-1.5 px-2 text-center">العملة</th>
+                      <th className="py-1.5 px-2 text-left">افتتاحي</th>
+                      <th className="py-1.5 px-2 text-left">داخل</th>
+                      <th className="py-1.5 px-2 text-left">خارج</th>
+                      <th className="py-1.5 px-2 text-left">ختامي</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {dailyMovementReport.cashboxSummaries.length === 0 ? (
+                      <tr><td colSpan={7} className="py-4 text-center text-slate-400">لا توجد صناديق ضمن النطاق.</td></tr>
+                    ) : dailyMovementReport.cashboxSummaries.map((cs) => (
+                      <tr key={cs.cashboxId}>
+                        <td className="py-1.5 px-2 font-semibold">{cs.cashboxName}</td>
+                        <td className="py-1.5 px-2">{cs.branchName}</td>
+                        <td className="py-1.5 px-2 text-center font-mono">{cs.currency}</td>
+                        <td className="py-1.5 px-2 text-left font-mono">{formatMoney(cs.openingBalance, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono text-emerald-700">{formatMoney(cs.totalIn, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono text-rose-700">{formatMoney(cs.totalOut, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono font-bold">{formatMoney(cs.closingBalance, symbol)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {reportDepth !== 'summary' && (
+              <>
+                {/* 2. Cash Inflows (Overlay Drill-Down) */}
+                <div className="border border-emerald-200 dark:border-emerald-900 rounded-lg overflow-hidden">
+                  <div className="px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/40 font-bold text-[11.5px] text-emerald-900 dark:text-emerald-200 flex items-center justify-between">
+                    <span>2) المقبوضات والداخل ({filteredInflows.length})</span>
+                    <span className="font-mono">{formatMoney(filteredTotalIn, symbol)}</span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-[11px]">
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {filteredInflows.length === 0 ? (
+                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد مقبوضات نقدية في الفترة.</td></tr>
+                        ) : filteredInflows.map((r) => (
+                          <tr key={r.id} className="hover:bg-emerald-50/50 dark:hover:bg-emerald-950/20">
+                            <td className="py-1.5 px-2 font-mono whitespace-nowrap">{r.date}</td>
+                            <td className="py-1.5 px-2 font-mono font-semibold text-brand-700 dark:text-emerald-400 whitespace-nowrap">{r.docNumber}</td>
+                            <td className="py-1.5 px-2 font-semibold whitespace-nowrap">{r.label}</td>
+                            <td className="py-1.5 px-2">{r.partyOrDetail} · <span className="text-slate-400">{r.branchName}</span></td>
+                            <td className="py-1.5 px-2 text-left font-mono font-bold text-emerald-700 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
+                            <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => openDmDrill(r)}
+                                className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>عرض</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* 3. Cash Outflows (Overlay Drill-Down) */}
+                <div className="border border-rose-200 dark:border-rose-900 rounded-lg overflow-hidden">
+                  <div className="px-3 py-1.5 bg-rose-50 dark:bg-rose-950/40 font-bold text-[11.5px] text-rose-900 dark:text-rose-200 flex items-center justify-between">
+                    <span>3) المدفوعات والخارج ({filteredOutflows.length})</span>
+                    <span className="font-mono">{formatMoney(filteredTotalOut, symbol)}</span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-[11px]">
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {filteredOutflows.length === 0 ? (
+                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد مدفوعات نقدية في الفترة.</td></tr>
+                        ) : filteredOutflows.map((r) => (
+                          <tr key={r.id} className="hover:bg-rose-50/50 dark:hover:bg-rose-950/20">
+                            <td className="py-1.5 px-2 font-mono whitespace-nowrap">{r.date}</td>
+                            <td className="py-1.5 px-2 font-mono font-semibold text-brand-700 dark:text-emerald-400 whitespace-nowrap">{r.docNumber}</td>
+                            <td className="py-1.5 px-2 font-semibold whitespace-nowrap">{r.label}</td>
+                            <td className="py-1.5 px-2">{r.partyOrDetail} · <span className="text-slate-400">{r.branchName}</span></td>
+                            <td className="py-1.5 px-2 text-left font-mono font-bold text-rose-700 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
+                            <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => openDmDrill(r)}
+                                className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>عرض</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* 4. Credit / Receivables & Payables (STRICTLY separated from Cash) */}
+                <div className="border border-amber-200 dark:border-amber-900 rounded-lg overflow-hidden">
+                  <div className="px-3 py-1.5 bg-amber-50 dark:bg-amber-950/40 font-bold text-[11.5px] text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                    <span>4) الآجل / الذمم — منفصل تماماً عن الصندوق ({filteredCredit.length})</span>
+                    <span className="font-mono text-[10.5px]">
+                      مبيعات آجلة: {formatMoney(dailyMovementReport.totals.totalCreditSales, symbol)} · مشتريات آجلة: {formatMoney(dailyMovementReport.totals.totalCreditPurchases, symbol)}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-[11px]">
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {filteredCredit.length === 0 ? (
+                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد حركات آجلة في الفترة.</td></tr>
+                        ) : filteredCredit.map((r) => (
+                          <tr key={r.id} className="hover:bg-amber-50/50 dark:hover:bg-amber-950/20">
+                            <td className="py-1.5 px-2 font-mono whitespace-nowrap">{r.date}</td>
+                            <td className="py-1.5 px-2 font-mono font-semibold text-brand-700 dark:text-emerald-400 whitespace-nowrap">{r.docNumber}</td>
+                            <td className="py-1.5 px-2 font-semibold whitespace-nowrap">{r.label}</td>
+                            <td className="py-1.5 px-2">{r.partyOrDetail} · <span className="text-slate-400">{r.branchName}</span></td>
+                            <td className="py-1.5 px-2 text-left font-mono font-bold text-amber-800 dark:text-amber-300 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
+                            <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => openDmDrill(r)}
+                                className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>عرض</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Pinned Mobile Bottom Bar (credit / debit / qty out / qty in) */}
+            <div
+              data-testid="dm-pinned-bottom-bar"
+              className="lg:hidden fixed bottom-13 inset-x-0 z-20 bg-white dark:bg-slate-900 border-t-2 border-[#0f3b6f] shadow-[0_-4px_14px_rgba(15,59,111,0.12)] grid grid-cols-4 text-center no-print"
+            >
+              <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800">
+                <div className="text-[9.5px] font-bold text-rose-700 dark:text-rose-400">دائن</div>
+                <div className="text-[11px] font-extrabold num text-rose-700 dark:text-rose-300 truncate">
+                  {formatMoney(filteredTotalOut, '')}
+                </div>
+              </div>
+              <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800">
+                <div className="text-[9.5px] font-bold text-emerald-700 dark:text-emerald-400">مدين</div>
+                <div className="text-[11px] font-extrabold num text-emerald-700 dark:text-emerald-300 truncate">
+                  {formatMoney(filteredTotalIn, '')}
+                </div>
+              </div>
+              <div className="py-1.5 px-1 border-l border-slate-200 dark:border-slate-800">
+                <div className="text-[9.5px] font-bold text-slate-600 dark:text-slate-300">كمية منصرف</div>
+                <div className="text-[11px] font-extrabold num text-slate-900 dark:text-white truncate">{qtyOutTotal}</div>
+              </div>
+              <div className="py-1.5 px-1">
+                <div className="text-[9.5px] font-bold text-[#0f3b6f] dark:text-sky-300">كمية واردة</div>
+                <div className="text-[11px] font-extrabold num text-[#0f3b6f] dark:text-sky-200 truncate">{qtyInTotal}</div>
+              </div>
+            </div>
+          </div>
+          );
+        })()}
 
         {/* Daily Sales & Top Items/Customers */}
         {report === 'daily_sales' && (
@@ -2154,7 +3125,36 @@ export function ReportsView() {
 
         {/* Single Item Trace Report */}
         {report === 'single_item_trace' && effectiveTraceItem && singleItemTraceData && (
-          <div className="p-4 space-y-3" data-testid="single-item-trace-report">
+          <div className="p-3 sm:p-4 space-y-2.5" data-testid="single-item-trace-report">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-display font-extrabold text-slate-900 dark:text-slate-100">
+                  {effectiveTraceItem.name}
+                </span>
+                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                  {effectiveTraceItem.code}
+                </span>
+                <span className="text-slate-500">
+                  {effectiveTraceItem.itemType} · {effectiveTraceItem.unit}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 num text-[11px]">
+                <span>
+                  البيع: <strong className="text-slate-900 dark:text-slate-100">{formatMoney(effectiveTraceItem.sellPrice, symbol)}</strong>
+                </span>
+                {canViewCostPrice && (
+                  <span>
+                    التكلفة: <strong className="text-slate-900 dark:text-slate-100">{formatMoney(effectiveTraceItem.costPrice, symbol)}</strong>
+                  </span>
+                )}
+                <span>
+                  الرصيد الفعلي:{' '}
+                  <strong className="text-emerald-700 dark:text-emerald-400">
+                    {formatInventoryStockUnit(effectiveTraceItem, getItemTotalStock(effectiveTraceItem), unitDisplayMode)}
+                  </strong>
+                </span>
+              </div>
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
               <div className="p-2.5 rounded border border-slate-200 dark:border-slate-800">
                 <div className="text-slate-500">رصيد أول الفترة</div>
@@ -2193,36 +3193,59 @@ export function ReportsView() {
                     <th className="text-left py-2 px-3">وارد</th>
                     <th className="text-left py-2 px-3">منصرف</th>
                     <th className="text-left py-2 px-3">الرصيد المتحرك</th>
+                    <th className="text-center py-2 px-2 no-print">إجراء</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {singleItemTraceData.rows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-6 text-center text-slate-400">لا توجد حركات للصنف خلال الفترة.</td>
+                      <td colSpan={9} className="py-6 text-center text-slate-400">لا توجد حركات للصنف خلال الفترة.</td>
                     </tr>
                   ) : (
-                    singleItemTraceData.rows.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-1.5 px-3 num text-slate-500">{r.date}</td>
-                        <td className="py-1.5 px-3 font-mono">{r.docNumber}</td>
-                        <td className="py-1.5 px-3 font-semibold">{r.movementLabel}</td>
-                        <td className="py-1.5 px-3 text-slate-500">{r.branchName}</td>
-                        <td className="py-1.5 px-3">{r.partyOrRef}</td>
-                        <td className="py-1.5 px-3 text-left num text-emerald-700 dark:text-emerald-400">
-                          {r.qtyIn > 0 ? formatInventoryStockUnit(effectiveTraceItem, r.qtyIn, unitDisplayMode) : '—'}
-                        </td>
-                        <td className="py-1.5 px-3 text-left num text-rose-700 dark:text-rose-400">
-                          {r.qtyOut > 0 ? formatInventoryStockUnit(effectiveTraceItem, r.qtyOut, unitDisplayMode) : '—'}
-                        </td>
-                        <td className="py-1.5 px-3 text-left num font-bold">
-                          {formatInventoryStockUnit(effectiveTraceItem, r.runningBalance, unitDisplayMode)}
-                        </td>
-                      </tr>
-                    ))
+                    singleItemTraceData.rows.map((r) => {
+                      const isInv = r.id.startsWith('inv-');
+                      return (
+                        <tr key={r.id}>
+                          <td className="py-1.5 px-3 num text-slate-500 whitespace-nowrap">{r.date}</td>
+                          <td className="py-1.5 px-3 font-mono whitespace-nowrap">{r.docNumber}</td>
+                          <td className="py-1.5 px-3 font-semibold whitespace-nowrap">{r.movementLabel}</td>
+                          <td className="py-1.5 px-3 text-slate-500 whitespace-nowrap">{r.branchName}</td>
+                          <td className="py-1.5 px-3">{r.partyOrRef}</td>
+                          <td className="py-1.5 px-3 text-left num text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                            {r.qtyIn > 0 ? formatInventoryStockUnit(effectiveTraceItem, r.qtyIn, unitDisplayMode) : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 text-left num text-rose-700 dark:text-rose-400 whitespace-nowrap">
+                            {r.qtyOut > 0 ? formatInventoryStockUnit(effectiveTraceItem, r.qtyOut, unitDisplayMode) : '—'}
+                          </td>
+                          <td className="py-1.5 px-3 text-left num font-bold whitespace-nowrap">
+                            {formatInventoryStockUnit(effectiveTraceItem, r.runningBalance, unitDisplayMode)}
+                          </td>
+                          <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
+                            {isInv ? (
+                              <button
+                                type="button"
+                                onClick={() => setDrillDownTarget({ docType: 'invoice', docNumber: r.docNumber })}
+                                className="h-6 px-2 rounded bg-[#0f3b6f] hover:bg-[#1b59a3] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>عرض</span>
+                              </button>
+                            ) : (
+                              <span className="text-slate-300">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+        {report === 'single_item_trace' && !effectiveTraceItem && (
+          <div className="p-8 text-center text-xs text-slate-400">
+            لا توجد أصناف مسجلة في هذا الفرع بعد — أضف صنفاً لعرض كشفه وسجل حركته.
           </div>
         )}
 
@@ -2971,6 +3994,7 @@ export function ReportsView() {
                       <th className="text-left py-2.5 px-4 font-medium">القيمة بالتكلفة</th>
                     )}
                     <th className="text-right py-2.5 px-4 font-medium">الحالة</th>
+                    <th className="text-center py-2.5 px-2 font-medium no-print">الكشف</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -2997,6 +4021,18 @@ export function ReportsView() {
                           <span className={low ? 'text-red-700 dark:text-red-400 font-semibold' : 'text-emerald-700 dark:text-emerald-400'}>
                             {low ? 'قارب على النفاد' : 'متوفر'}
                           </span>
+                        </td>
+                        <td className="py-2 px-2 text-center no-print">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedTraceItemId(i.id);
+                              setReport('single_item_trace');
+                            }}
+                            className="px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                          >
+                            كشف
+                          </button>
                         </td>
                       </tr>
                     );
@@ -4190,7 +5226,7 @@ export function ReportsView() {
                     {trialBalanceData.rows.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-8 text-center text-slate-400">
-                          لا توجد قيود يومية مرحّلة بعد. افتح قسم المحاسبة ← القيود اليومية واضغط «ترحيل القيود التاريخية».
+                          لا توجد قيود يومية ضمن هذه الفترة — يتم ترحيل كل فاتورة وسند تلقائياً فور حفظه.
                         </td>
                       </tr>
                     ) : (
@@ -4317,46 +5353,97 @@ export function ReportsView() {
 
         {/* 14. Balance Sheet */}
         {report === 'balance_sheet' && (
-          <div className="p-5 space-y-5" data-testid="balance-sheet-report">
+          <div className="p-4 space-y-4" data-testid="balance-sheet-report">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-display font-bold">الميزانية العمومية (المركز المالي)</h2>
                 <p className="text-xs text-slate-500 mt-0.5 num">كما في تاريخ: {toDate}</p>
               </div>
               <span
-                className={`px-3 py-1 rounded-full text-xs font-bold ${
+                className={`px-3 py-1 rounded-md text-xs font-bold border ${
                   balanceSheetData.isBalanced
-                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
-                    : 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                    : 'bg-red-50 text-red-800 border-red-300 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
                 }`}
               >
-                {balanceSheetData.isBalanced ? 'الميزانية متوازنة (الأصول = الخصوم + حقوق الملكية)' : 'تحتاج لمراجعة التوازن'}
+                {balanceSheetData.isBalanced
+                  ? 'الميزانية متوازنة (الأصول = الخصوم + حقوق الملكية)'
+                  : `غير متوازنة — الفارق: ${balanceSheetData.balanceDifference > 0 ? '+' : ''}${formatMoney(balanceSheetData.balanceDifference, symbol)}`}
               </span>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
-              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="px-4 py-2.5 bg-emerald-50/70 dark:bg-emerald-950/30 font-bold text-emerald-800 dark:text-emerald-300">
+            {/* Pinpoint Variance Diagnostic Panel — shows WHERE the imbalance is coming from */}
+            {!balanceSheetData.isBalanced || balanceSheetData.diagnostics.length > 0 ? (
+              <div
+                data-testid="balance-sheet-diagnostics"
+                className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50/70 dark:bg-red-950/25 p-3 space-y-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200/80 dark:border-red-900/60 pb-2">
+                  <div className="font-bold text-red-900 dark:text-red-200">
+                    تشخيص مكان الفارق في الميزانية ({balanceSheetData.diagnostics.length})
+                  </div>
+                  <div className="font-mono font-extrabold text-red-800 dark:text-red-300 num">
+                    صافي الفارق: {balanceSheetData.balanceDifference > 0 ? '+' : ''}
+                    {formatMoney(balanceSheetData.balanceDifference, symbol)}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {balanceSheetData.diagnostics.map((d) => (
+                    <div
+                      key={d.id}
+                      className="rounded-md bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/70 p-2.5 flex items-start justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">{d.label}</div>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
+                          {d.detail}
+                        </div>
+                        <div className="font-mono font-bold text-red-700 dark:text-red-400 num mt-1">
+                          القيمة: {d.amount > 0 ? '+' : ''}{formatMoney(d.amount, symbol)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          jumpToRecord({
+                            nav: d.targetNav,
+                            tab: d.targetTab,
+                            branchId: effectiveBranchId !== 'all' ? effectiveBranchId : undefined,
+                          })
+                        }
+                        className="erp-btn h-7 px-2.5 text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        مراجعة
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                <div className="px-4 py-2 bg-emerald-50/70 dark:bg-emerald-950/30 font-bold text-emerald-800 dark:text-emerald-300">
                   جانب الأصول (الموجودات)
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>النقدية والصناديق</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.assets.cashAndCashboxes, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>ذمم العملاء (المدينون)</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.assets.accountsReceivable, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>قيمة المخزون السلعي (بالتكلفة)</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.assets.inventoryValuation, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>أصول أخرى</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.assets.otherAssets, symbol)}</span>
                   </div>
-                  <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/50 flex justify-between font-bold text-sm">
+                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/50 flex justify-between font-bold text-sm">
                     <span>إجمالي الأصول</span>
                     <span className="num text-emerald-700 dark:text-emerald-400">
                       {formatMoney(balanceSheetData.assets.totalAssets, symbol)}
@@ -4365,32 +5452,36 @@ export function ReportsView() {
                 </div>
               </div>
 
-              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="px-4 py-2.5 bg-sky-50/70 dark:bg-sky-950/30 font-bold text-sky-800 dark:text-sky-300">
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                <div className="px-4 py-2 bg-sky-50/70 dark:bg-sky-950/30 font-bold text-sky-800 dark:text-sky-300">
                   جانب الخصوم وحقوق الملكية (المطلوبات)
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>ذمم الموردين (الدائنون)</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.liabilities.accountsPayable, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>التزامات وأرصدة دائنة أخرى</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.liabilities.otherLiabilities, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 bg-slate-50/50 dark:bg-slate-900 flex justify-between font-bold">
+                  <div className="px-4 py-2 bg-slate-50/50 dark:bg-slate-900 flex justify-between font-bold">
                     <span>إجمالي الخصوم</span>
                     <span className="num">{formatMoney(balanceSheetData.liabilities.totalLiabilities, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
                     <span>رأس المال والأرصدة الافتتاحية والمرحلة</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.equity.capitalAndOpening, symbol)}</span>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between">
+                  <div className="px-4 py-2 flex justify-between">
+                    <span>أرباح محتجزة</span>
+                    <span className="num font-semibold">{formatMoney(balanceSheetData.equity.retainedEarnings, symbol)}</span>
+                  </div>
+                  <div className="px-4 py-2 flex justify-between">
                     <span>صافي دخل الفترة</span>
                     <span className="num font-semibold">{formatMoney(balanceSheetData.equity.currentNetIncome, symbol)}</span>
                   </div>
-                  <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/50 flex justify-between font-bold text-sm">
+                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/50 flex justify-between font-bold text-sm">
                     <span>إجمالي الخصوم وحقوق الملكية</span>
                     <span className="num text-sky-700 dark:text-sky-400">
                       {formatMoney(balanceSheetData.totalLiabilitiesAndEquity, symbol)}
@@ -4578,14 +5669,14 @@ export function ReportsView() {
           </div>
         )}
 
-        {/* Mandatory Official Print Footer */}
+        {/* Mandatory Official Print Footer (Print-Only) */}
         <div
           data-testid="report-print-footer"
-          className="px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-[9.5px] text-slate-500 num"
+          className="hidden print:flex px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex-wrap items-center justify-between gap-2 text-[9.5px] text-slate-500 num"
         >
           <span>{activeBranchObj?.name || currentUser.fullName}</span>
           <span>
-            تاريخ ووقت الطباعة: {new Date().toLocaleString('ar-SA')}
+            تاريخ ووقت الطباعة: <span dir="ltr" className="font-mono">{formatEnglishDateTime()}</span>
           </span>
         </div>
       </div>
@@ -4622,6 +5713,21 @@ export function ReportsView() {
           onClose={() => setFollowUpTarget(null)}
         />
       )}
+
+      <ReportColumnCustomizerModal
+        open={customizerOpen}
+        onClose={() => setCustomizerOpen(false)}
+        reportTitle={REPORT_LIST.find((r) => r.id === report)?.label.replace(/^\d+\.\s*/, '') || 'تقرير مالي'}
+        reportKey={report}
+        defaultColumns={defaultReportColumns}
+        prefs={reportPrintPrefs}
+        onApply={(next) => setReportPrintPrefs(next)}
+      />
+
+      <DocumentDrillDownModal
+        target={drillDownTarget}
+        onClose={() => setDrillDownTarget(null)}
+      />
     </div>
   );
 }

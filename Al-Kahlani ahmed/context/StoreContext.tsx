@@ -136,10 +136,20 @@ import {
 import {
   evaluateSubscriptionAccess,
   generateBranchJoinKey,
+  getDeviceFingerprint,
   hashMasterKey,
+  isCloudSyncAllowedForSubscriber,
+  loadLastSeenEpochDay,
   normalizeBranchJoinKey,
+  validateCloudSyncGrantToken,
 } from '../utils/licenseEngine';
-import { getAndroidBridge, mirrorStateToDurableStorage, saveSafetySnapshot } from '../utils/databaseEngine';
+import { getAndroidBridge, mirrorStateToDurableStorage, saveSafetySnapshot, setNativeSecureScreen } from '../utils/databaseEngine';
+import { runIncrementalStateMigrations } from '../utils/schemaMigrations';
+import {
+  buildMasterCatalogEntry,
+  canMutateMasterCatalog,
+  upsertMasterItemAcrossBranches,
+} from '../utils/masterCatalogService';
 import {
   appendProcessedChecksums,
   buildTimestampedBackupFilename,
@@ -406,6 +416,7 @@ interface StoreContextValue {
     toDateIso: string;
     mode: SyncRepairMode;
   }) => { ok: boolean; affectedCount: number; message: string };
+  activateCloudSyncGrant: (token: string) => { ok: boolean; message: string; expiresAt?: string };
 
   // Auth (Unified Login + Owner Registration + Employee Login)
   login: (
@@ -588,7 +599,8 @@ interface StoreContextValue {
   deleteItem: (id: string) => { ok: boolean; error?: string };
   saveSpecialGroup: (group: Omit<SpecialItemGroup, 'id' | 'branchId'> & { id?: string }) => { ok: boolean; error?: string };
   deleteSpecialGroup: (id: string) => { ok: boolean; error?: string };
-  saveWarehouse: (wh: Omit<Warehouse, 'id' | 'branchId'> & { id?: string }) => { ok: boolean; error?: string };
+  saveWarehouse: (wh: Omit<Warehouse, 'id' | 'branchId'> & { id?: string; branchId?: string }) => { ok: boolean; error?: string };
+  deleteWarehouse: (id: string) => { ok: boolean; error?: string };
   reconcileAndSyncInventoryQuantities: (branchId?: string | 'all') => {
     ok: boolean;
     updatedCount: number;
@@ -1124,7 +1136,7 @@ function loadInitialState(): AppState {
                 supabaseUrl: sanitizeCloudUrl(parsedSyncCfg?.supabaseUrl || envSupaUrl),
                 supabaseAnonKey:
                   parsedSyncCfg?.supabaseAnonKey || envSupaKey || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
-                autoSyncEnabled: parsedSyncCfg?.autoSyncEnabled !== false,
+                autoSyncEnabled: parsedSyncCfg?.autoSyncEnabled === true,
                 syncIntervalSec: parsedSyncCfg?.syncIntervalSec || 60,
               };
             })(),
@@ -1146,7 +1158,7 @@ function loadInitialState(): AppState {
           accounts: ensureEssentialChartOfAccounts(loadedState.accounts || []),
         });
         if (secureSession?.accessToken && sanitizedLoaded.settings.syncConfig) {
-          return {
+          return runIncrementalStateMigrations({
             ...sanitizedLoaded,
             settings: {
               ...sanitizedLoaded.settings,
@@ -1156,15 +1168,15 @@ function loadInitialState(): AppState {
                 supabaseRefreshToken: secureSession.refreshToken,
               },
             },
-          };
+          }).state;
         }
-        return sanitizedLoaded;
+        return runIncrementalStateMigrations(sanitizedLoaded).state;
       }
     }
   } catch {
     // fallback to seed
   }
-  return {
+  return runIncrementalStateMigrations({
     ...seed,
     roles: seed.roles && seed.roles.length > 0 ? seed.roles : createDefaultRoleDefinitions(ownerIdDefault),
     productLedger: seed.productLedger || [],
@@ -1191,39 +1203,21 @@ function loadInitialState(): AppState {
         supabaseUrl: sanitizeCloudUrl(envSupaUrl || seed.settings.syncConfig?.supabaseUrl),
         supabaseAnonKey:
           envSupaKey || seed.settings.syncConfig?.supabaseAnonKey || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
-        autoSyncEnabled: true,
+        autoSyncEnabled: false,
         syncIntervalSec: 60,
       },
     },
-  };
+  }).state;
 }
 
-function loadInitialSession(state: AppState): UserAccount | null {
+function loadInitialSession(_state: AppState): UserAccount | null {
+  // القفل الإلزامي عند إغلاق أو إعادة فتح التطبيق:
+  // نمسح أي مؤشر جلسة مستخدم قديم في localStorage حتى يطلب النظام كلمة المرور دائماً
+  // مع الإبقاء التام على ارتباط الفرع (DEVICE_BRANCH_BINDING_KEY) وقاعدة البيانات المشفرة دون أي مساس.
   try {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') {
-      return state.users.find((u) => u.role === 'admin') ?? state.users[0] ?? null;
-    }
-    const isOwnerSession =
-      localStorage.getItem(OWNER_SESSION_KEY) === '1' ||
-      localStorage.getItem(PLATFORM_OWNER_SESSION_KEY) === '1';
-    const userId = localStorage.getItem(SESSION_KEY);
-    if (userId) {
-      const activeMatch = state.users.find((u) => u.id === userId && u.isActive);
-      if (activeMatch) return activeMatch;
-      if (isOwnerSession) {
-        return (
-          state.users.find((u) => u.id === userId) ??
-          state.users.find((u) => u.role === 'admin') ??
-          state.users[0] ??
-          null
-        );
-      }
-      return null;
-    }
-    if (isOwnerSession) {
-      return state.users.find((u) => u.role === 'admin') ?? state.users[0] ?? null;
-    }
+    localStorage.removeItem(SESSION_KEY);
+    localStorage.removeItem(OWNER_SESSION_KEY);
+    localStorage.removeItem(PLATFORM_OWNER_SESSION_KEY);
   } catch {
     // ignore
   }
@@ -1231,7 +1225,11 @@ function loadInitialSession(state: AppState): UserAccount | null {
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [state, rawSetState] = useState<AppState>(() => loadInitialState());
+  const [state, rawSetState] = useState<AppState>(() => {
+    const initial = loadInitialState();
+    const res = backfillJournalEntriesFromState(initial, { id: 'system', fullName: 'الترحيل التلقائي' });
+    return res.addedCount > 0 ? { ...initial, journalEntries: res.entries } : initial;
+  });
   const setState: React.Dispatch<React.SetStateAction<AppState>> = React.useCallback((updater) => {
     rawSetState((prev) => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
@@ -1302,21 +1300,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [deepLink, setDeepLink] = useState<DeepLinkTarget | null>(null);
   const [alertsModalOpen, setAlertsModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [isOwnerPortal, setIsOwnerPortal] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(OWNER_SESSION_KEY) === '1';
-    } catch {
-      return false;
+
+  // الترحيل التلقائي: أي فاتورة أو سند بدون قيد يومي يُرحّل تلقائياً بعد الاستيراد أو المزامنة أو الاستعادة
+  useEffect(() => {
+    const invCount = state.invoices.length;
+    const vCount = state.vouchers.length;
+    if (invCount === 0 && vCount === 0) return;
+    const res = backfillJournalEntriesFromState(state, { id: 'system', fullName: 'الترحيل التلقائي' });
+    if (res.addedCount > 0) {
+      rawSetState((prev) => {
+        const recheck = backfillJournalEntriesFromState(prev, { id: 'system', fullName: 'الترحيل التلقائي' });
+        return recheck.addedCount > 0 ? { ...prev, journalEntries: recheck.entries } : prev;
+      });
     }
-  });
+  }, [state.invoices.length, state.vouchers.length, state.journalEntries?.length]);
+  const [isOwnerPortal, setIsOwnerPortal] = useState<boolean>(false);
   const [isOwnerPreviewingSubscriber, setIsOwnerPreviewingSubscriber] = useState(false);
-  const [isPlatformOwnerSession, setIsPlatformOwnerSession] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(PLATFORM_OWNER_SESSION_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
+  const [isPlatformOwnerSession, setIsPlatformOwnerSession] = useState<boolean>(false);
   const [connectivity, setConnectivity] = useState<ConnectivitySnapshot>({
     isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
     isReachable: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
@@ -1346,6 +1346,88 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     () => (currentUserId ? state.users.find((u) => u.id === currentUserId) ?? null : null),
     [currentUserId, state.users]
   );
+
+  // تفعيل FLAG_SECURE تلقائياً في شاشات كلمات المرور والرواتب وسجل الرقابة والإدارة وبوابة المطور
+  useEffect(() => {
+    const needsSecureScreen =
+      !currentUserId ||
+      isOwnerPortal ||
+      activeNav === 'audit_log' ||
+      activeNav === 'operations_hub' ||
+      activeNav === 'admin';
+    setNativeSecureScreen(needsSecureScreen);
+  }, [currentUserId, isOwnerPortal, activeNav]);
+
+  // القفل التلقائي القابل للضبط من الإعدادات (الافتراضي: 5 دقائق — القفل الفوري عند زر تسجيل الخروج فقط أو عند اختيار «فوري»)
+  useEffect(() => {
+    if (!currentUserId && !isOwnerPortal) return;
+    const timeoutMins =
+      typeof state.settings.autoLockTimeoutMinutes === 'number'
+        ? state.settings.autoLockTimeoutMinutes
+        : 5;
+    const IDLE_LOCK_MS = timeoutMins === 0 ? 5_000 : timeoutMins * 60 * 1000;
+    const BACKGROUND_LOCK_MS = timeoutMins === 0 ? 1_000 : timeoutMins * 60 * 1000;
+    let lastActivity = Date.now();
+    let hiddenAt: number | null = null;
+
+    const clearSessionKeepBranch = () => {
+      setCurrentUserId(null);
+      setAlertsModalOpen(false);
+      setIsOwnerPreviewingSubscriber(false);
+      setIsPlatformOwnerSession(false);
+      setIsOwnerPortal(false);
+      try {
+        localStorage.removeItem(SESSION_KEY);
+        localStorage.removeItem(OWNER_SESSION_KEY);
+        localStorage.removeItem(PLATFORM_OWNER_SESSION_KEY);
+      } catch {
+        // ignore
+      }
+    };
+
+    const bumpActivity = () => {
+      lastActivity = Date.now();
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else if (hiddenAt && Date.now() - hiddenAt >= BACKGROUND_LOCK_MS) {
+        clearSessionKeepBranch();
+      } else {
+        hiddenAt = null;
+        lastActivity = Date.now();
+      }
+    };
+
+    const win = window as unknown as {
+      __alkahlaniOnAppResume?: (elapsedMs: number) => void;
+    };
+    win.__alkahlaniOnAppResume = (elapsedMs: number) => {
+      if (Number(elapsedMs) >= BACKGROUND_LOCK_MS) {
+        clearSessionKeepBranch();
+      }
+    };
+
+    const events = ['pointerdown', 'keydown', 'touchstart', 'scroll'];
+    for (const ev of events) {
+      window.addEventListener(ev, bumpActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = window.setInterval(() => {
+      if (Date.now() - lastActivity >= IDLE_LOCK_MS) {
+        clearSessionKeepBranch();
+      }
+    }, 15_000);
+
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, bumpActivity);
+      }
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(intervalId);
+      delete win.__alkahlaniOnAppResume;
+    };
+  }, [currentUserId, isOwnerPortal, state.settings.autoLockTimeoutMinutes]);
 
   const syncOutboxCount = useMemo(
     () =>
@@ -1546,7 +1628,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     root.classList.add(`ui-density-${state.settings.uiDensity || 'comfortable'}`);
     root.classList.remove('ui-radius-sharp', 'ui-radius-rounded', 'ui-radius-soft');
     root.classList.add(`ui-radius-${state.settings.uiCardRadius || 'rounded'}`);
-  }, [state.settings.theme, state.settings.fontSize, state.settings.uiDensity, state.settings.uiCardRadius]);
+    root.dataset.brandTheme = state.settings.themeColor || 'navy';
+  }, [
+    state.settings.theme,
+    state.settings.fontSize,
+    state.settings.uiDensity,
+    state.settings.uiCardRadius,
+    state.settings.themeColor,
+  ]);
 
   const setActiveBranchId = (id: string | 'all') => {
     if (!currentUser) return;
@@ -2155,12 +2244,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setCurrentUserId(operator.id);
       setActiveBranchIdState(branch.id);
       setActiveNav('dashboard');
-      try {
-        localStorage.setItem(SESSION_KEY, operator.id);
-        localStorage.removeItem(PLATFORM_OWNER_SESSION_KEY);
-      } catch {
-        // ignore
-      }
       return operator;
     };
 
@@ -2392,19 +2475,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const runCloudSyncNow: StoreContextValue['runCloudSyncNow'] = async (silent = false, options) => {
-    if (stateRef.current.settings.subscriptionMode === 'drive_only' && !options?.fullRepull) {
+    const syncGate = isCloudSyncAllowedForSubscriber({
+      subscriptionMode: stateRef.current.settings.subscriptionMode,
+      cloudSyncGrant: stateRef.current.settings.cloudSyncGrant,
+      currentDeviceFingerprint: getDeviceFingerprint(),
+      todayIso,
+      lastSeenEpochDay: loadLastSeenEpochDay(),
+      isPlatformOwner: isOwnerPortal || isPlatformOwnerSession,
+    });
+    if (!syncGate.allowed && !options?.fullRepull) {
       const skipped: CloudSyncSummary = {
-        ok: true,
+        ok: false,
         mode: 'offline_queued',
         pushedCount: 0,
         deletedCount: 0,
         pulledCount: 0,
         remainingOutboxCount: (stateRef.current.syncOutbox || []).filter((o) => o.status !== 'synced').length,
         syncedAtIso: getTrustedIsoTimestamp(),
-        message: 'النظام يعمل بباقة Google Drive والتخزين المحلي فقط — المزامنة السحابية الفورية متوقفة.',
+        message: syncGate.reason,
         nextState: stateRef.current,
       };
       setLastCloudSyncSummary(skipped);
+      if (!silent) {
+        pushToast('warning', syncGate.reason);
+      }
       return skipped;
     }
     setIsCloudSyncing(true);
@@ -2650,10 +2744,46 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return { ok: res.ok, affectedCount: res.affectedCount, message: res.message };
   };
 
+  const activateCloudSyncGrant: StoreContextValue['activateCloudSyncGrant'] = (token) => {
+    const fp = getDeviceFingerprint();
+    const check = validateCloudSyncGrantToken({
+      token,
+      currentDeviceFingerprint: fp,
+      referenceDate: todayIso,
+      lastSeenEpochDay: loadLastSeenEpochDay(),
+    });
+    if (!check.valid || !check.expiresAt) {
+      pushToast('error', check.message);
+      return { ok: false, message: check.message };
+    }
+    const nowIso = getTrustedIsoTimestamp();
+    setState((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
+        subscriptionMode: 'cloud_and_drive',
+        cloudSyncGrant: {
+          token: token.trim().toUpperCase(),
+          enabled: true,
+          grantedAt: nowIso,
+          expiresAt: check.expiresAt!,
+          deviceFingerprint: fp,
+          days: check.days,
+        },
+        syncConfig: {
+          ...(prev.settings.syncConfig || getDefaultSyncConfig(prev.settings.companyEmail)),
+          autoSyncEnabled: true,
+        },
+      },
+    }));
+    pushToast('success', check.message);
+    return { ok: true, message: check.message, expiresAt: check.expiresAt };
+  };
+
   // Monitor real connectivity + auto-sync when coming back online or on periodic interval
   useEffect(() => {
     const syncCfg = state.settings.syncConfig;
-    const autoEnabled = syncCfg?.autoSyncEnabled !== false;
+    const autoEnabled = syncCfg?.autoSyncEnabled === true;
     void checkRealInternetConnectivity({
       probeUrl: syncCfg?.supabaseUrl || DEFAULT_SUPABASE_URL,
       anonKey: syncCfg?.supabaseAnonKey || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
@@ -2661,7 +2791,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     const canAutoSync = () => {
       const c = stateRef.current.settings.syncConfig;
-      if (!currentUserId || c?.autoSyncEnabled === false) return false;
+      if (!currentUserId || c?.autoSyncEnabled !== true) return false;
+      const grant = isCloudSyncAllowedForSubscriber({
+        subscriptionMode: stateRef.current.settings.subscriptionMode,
+        cloudSyncGrant: stateRef.current.settings.cloudSyncGrant,
+        currentDeviceFingerprint: getDeviceFingerprint(),
+        todayIso,
+        lastSeenEpochDay: loadLastSeenEpochDay(),
+        isPlatformOwner: isOwnerPortal || isPlatformOwnerSession,
+      });
+      if (!grant.allowed) return false;
       const hasToken = Boolean(c?.supabaseAccessToken?.trim());
       const hasUuidTenant = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
         (c?.tenantId || c?.cloudUserId || '').trim()
@@ -2702,6 +2841,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     state.settings.syncConfig?.syncIntervalSec,
     state.settings.syncConfig?.supabaseUrl,
     state.settings.syncConfig?.supabaseAnonKey,
+    state.settings.cloudSyncGrant?.token,
+    state.settings.cloudSyncGrant?.expiresAt,
   ]);
 
   // Sync active owner ads & developer telemetry automatically when online
@@ -2730,10 +2871,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       !currentUserId ||
       pendingNewOutboxCount === 0 ||
       !connectivity.isOnline ||
-      syncCfg?.autoSyncEnabled === false
+      syncCfg?.autoSyncEnabled !== true
     ) {
       return;
     }
+    const grant = isCloudSyncAllowedForSubscriber({
+      subscriptionMode: stateRef.current.settings.subscriptionMode,
+      cloudSyncGrant: stateRef.current.settings.cloudSyncGrant,
+      currentDeviceFingerprint: getDeviceFingerprint(),
+      todayIso,
+      lastSeenEpochDay: loadLastSeenEpochDay(),
+      isPlatformOwner: isOwnerPortal || isPlatformOwnerSession,
+    });
+    if (!grant.allowed) return;
     const hasToken = Boolean(syncCfg?.supabaseAccessToken?.trim());
     const hasUuidTenant = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
       (syncCfg?.tenantId || syncCfg?.cloudUserId || '').trim()
@@ -2865,13 +3015,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
       setActiveBranchIdState('all');
       setAlertsModalOpen(false);
-      try {
-        if (ownerAccount) localStorage.setItem(SESSION_KEY, ownerAccount.id);
-        localStorage.setItem(OWNER_SESSION_KEY, '1');
-        localStorage.setItem(PLATFORM_OWNER_SESSION_KEY, '1');
-      } catch {
-        // ignore
-      }
       void connectOwnerCloudSession(trimmedPass, { silent: true });
       pushToast('success', `مرحباً ${curState.ownerConfig.ownerName} — تم فتح لوحة مطوّر النظام بنجاح.`);
       return { ok: true, isPlatformOwner: true };
@@ -3091,12 +3234,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setCurrentUserId(matchedRemoteUser.id);
           setActiveBranchIdState(targetBranch);
           setActiveNav('dashboard');
-          try {
-            localStorage.setItem(SESSION_KEY, matchedRemoteUser.id);
-            localStorage.removeItem(PLATFORM_OWNER_SESSION_KEY);
-          } catch {
-            // ignore
-          }
           pushToast(
             'success',
             `تم تسجيل الدخول واستعادة بيانات السحابة بنجاح (${pulledOutcome.pulledCount} سجل).`
@@ -3156,12 +3293,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setCurrentUserId(user.id);
     setActiveBranchIdState(nextBranch);
     setActiveNav('dashboard');
-    try {
-      localStorage.setItem(SESSION_KEY, user.id);
-      localStorage.removeItem(PLATFORM_OWNER_SESSION_KEY);
-    } catch {
-      // ignore
-    }
     // Automatic silent background cloud auth for admins / owners when online
     if (connectivity.isOnline && user.role === 'admin' && trimmedPass.length >= 3) {
       const resolvedCfg = resolveSupabaseConfig(stateRef.current.settings.syncConfig);
@@ -3342,17 +3473,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setCurrentUserId(res.ownerUser.id);
     setActiveBranchIdState('all');
     setActiveNav('dashboard');
-    try {
-      localStorage.setItem(SESSION_KEY, res.ownerUser.id);
-      localStorage.removeItem(PLATFORM_OWNER_SESSION_KEY);
-    } catch {
-      // ignore
-    }
-    if (connectivity.isOnline && finalState.settings.syncConfig?.supabaseAccessToken) {
-      window.setTimeout(() => {
-        void runCloudSyncNow(true);
-      }, 150);
-    }
+    // Do NOT auto-run cloud sync for new subscribers — sync remains disabled until developer issues a timed grant
     pushToast(
       'success',
       `مرحباً ${res.ownerUser.fullName}! تم إنشاء حساب المالك وربط «${res.mainBranch.name}» بنجاح.`
@@ -3443,13 +3564,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
     setActiveBranchIdState('all');
     setAlertsModalOpen(false);
-    try {
-      if (ownerAccount) localStorage.setItem(SESSION_KEY, ownerAccount.id);
-      localStorage.setItem(OWNER_SESSION_KEY, '1');
-      localStorage.setItem(PLATFORM_OWNER_SESSION_KEY, '1');
-    } catch {
-      // ignore
-    }
     if (password.trim()) {
       void connectOwnerCloudSession(password, { silent: true });
     }
@@ -3466,11 +3580,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!adminUser) return;
     setIsOwnerPortal(false);
     setIsOwnerPreviewingSubscriber(true);
-    try {
-      localStorage.removeItem(OWNER_SESSION_KEY);
-    } catch {
-      // ignore
-    }
     setCurrentUserId(adminUser.id);
     setActiveBranchIdState('all');
     setActiveNav('dashboard');
@@ -3480,11 +3589,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const returnToOwnerPortal = () => {
     setIsOwnerPreviewingSubscriber(false);
     setIsOwnerPortal(true);
-    try {
-      localStorage.setItem(OWNER_SESSION_KEY, '1');
-    } catch {
-      // ignore
-    }
   };
 
   const quickSetCustomerRegion = (customerId: string, regionId: string) => {
@@ -7094,17 +7198,46 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return { ok: true };
   };
 
-  // --- Inventory CRUD ---
+  // --- Inventory CRUD (Two-Layer Master Item Catalog: Admin-Only Master Definitions + Isolated Branch Stocks) ---
   const saveItem: StoreContextValue['saveItem'] = (input) => {
     if (!currentUser) return { ok: false, error: 'غير مصرح.' };
     const writeGuard = ensureWriteAllowed(undefined, input.branchId || workingBranchId);
     if (!writeGuard.ok) return { ok: false, error: writeGuard.error };
     if (!input.name.trim()) return { ok: false, error: 'يرجى إدخال اسم الصنف.' };
     const branchId = input.branchId || workingBranchId;
-    if (!hasBranchPermission(currentUser, branchId, 'canManageItems')) {
+    const isAdmin = canMutateMasterCatalog(currentUser.role);
+
+    // إضافة أو تعديل أسماء الأصناف والوحدات محصور في الأدمن فقط (المادة 18)
+    if (!input.id && !isAdmin) {
+      return {
+        ok: false,
+        error: 'إضافة أصناف جديدة إلى الدليل المركزي محصور في مدير النظام (الأدمن) فقط. الفروع تستخدم الأصناف الموحّدة مباشرة.',
+      };
+    }
+    if (input.id) {
+      const prevCheck = state.items.find((i) => i.id === input.id);
+      if (prevCheck && !isAdmin) {
+        const masterChanged =
+          input.name.trim() !== prevCheck.name.trim() ||
+          (input.code || '').trim() !== prevCheck.code.trim() ||
+          (input.barcode || '') !== (prevCheck.barcode || '') ||
+          input.unit !== prevCheck.unit ||
+          input.specialGroupId !== prevCheck.specialGroupId ||
+          JSON.stringify((input.extraUnits || []).map((u) => [u.unitName, u.packFactor])) !==
+            JSON.stringify((prevCheck.extraUnits || []).map((u) => [u.unitName, u.packFactor]));
+        if (masterChanged) {
+          return {
+            ok: false,
+            error: 'تعديل اسم الصنف أو الكود أو الوحدات محصور في الأدمن فقط. يمكنك تحديث كمية وسعر الفرع فقط.',
+          };
+        }
+      }
+    }
+
+    if (!isAdmin && !hasBranchPermission(currentUser, branchId, 'canManageItems')) {
       return { ok: false, error: 'ليست لديك صلاحية إدارة الأصناف في هذا الفرع.' };
     }
-    if (input.id && !hasBranchPermission(currentUser, branchId, 'canEdit')) {
+    if (input.id && !isAdmin && !hasBranchPermission(currentUser, branchId, 'canEdit')) {
       return { ok: false, error: 'ليست لديك صلاحية تعديل بيانات الأصناف.' };
     }
     const effectiveCode = input.id
@@ -7123,41 +7256,76 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
+    const unifiedPricing = Boolean(state.settings.unifiedItemPricingEnabled);
+
     if (input.id) {
       const prevItem = state.items.find((i) => i.id === input.id);
       if (!prevItem) return { ok: false, error: 'الصنف غير موجود.' };
       const updatedItem = stampSyncMetadata(
-        { ...prevItem, ...input, id: prevItem.id, branchId: prevItem.branchId, code: effectiveCode, name: input.name.trim() },
+        {
+          ...prevItem,
+          ...input,
+          id: prevItem.id,
+          globalId: prevItem.globalId || effectiveCode || prevItem.id,
+          branchId: prevItem.branchId,
+          code: effectiveCode,
+          name: input.name.trim(),
+        },
         { userId: ownerUid, branchId: prevItem.branchId, syncFlag: 0, nowIso }
       );
-      setState((prev) => ({
-        ...prev,
-        items: prev.items.map((i) => (i.id === input.id ? updatedItem : i)),
-        syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
-          tableName: 'inventory_items',
-          operation: 'UPDATE',
-          recordId: updatedItem.id,
-          globalId: updatedItem.globalId!,
-          payload: updatedItem,
-          userId: ownerUid,
-          branchId: updatedItem.branchId,
-          nowIso,
-        }),
-        auditLogs: [
-          makeAudit(
-            currentUser,
-            'update',
-            'صنف',
-            prevItem.id,
-            input.name,
-            `سعر البيع: ${prevItem.sellPrice} | المجموعة: ${prevItem.specialGroupId || 'عادي'}`,
-            `سعر البيع: ${input.sellPrice} | المجموعة: ${input.specialGroupId || 'عادي'}`,
-            prevItem.branchId
-          ),
-          ...prev.auditLogs,
-        ],
-      }));
-      pushToast('success', `تم تحديث بيانات الصنف "${input.name}".`);
+      const masterEntry = buildMasterCatalogEntry(updatedItem, {
+        userId: ownerUid,
+        nowIso,
+        unifiedSellPrice: unifiedPricing ? updatedItem.sellPrice : null,
+        isArchived: Boolean(updatedItem.isArchived),
+      });
+      setState((prev) => {
+        const synced = isAdmin
+          ? upsertMasterItemAcrossBranches({
+              items: prev.items.map((i) => (i.id === input.id ? updatedItem : i)),
+              masterItems: prev.masterItems || [],
+              branches: prev.branches,
+              master: masterEntry,
+              unifiedItemPricingEnabled: Boolean(prev.settings.unifiedItemPricingEnabled),
+              defaultCostPrice: updatedItem.costPrice,
+              defaultSellPrice: updatedItem.sellPrice,
+              defaultReorderLevel: updatedItem.reorderLevel,
+              makeItemId: (bid) => makeId(`itm-${bid}`),
+            })
+          : {
+              items: prev.items.map((i) => (i.id === input.id ? updatedItem : i)),
+              masterItems: prev.masterItems || [],
+            };
+        return {
+          ...prev,
+          items: synced.items,
+          masterItems: synced.masterItems,
+          syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
+            tableName: 'inventory_items',
+            operation: 'UPDATE',
+            recordId: updatedItem.id,
+            globalId: updatedItem.globalId!,
+            payload: updatedItem,
+            userId: ownerUid,
+            branchId: updatedItem.branchId,
+            nowIso,
+          }),
+          auditLogs: [
+            makeAudit(
+              currentUser,
+              'update',
+              'صنف',
+              prevItem.id,
+              input.name,
+              `سعر البيع: ${prevItem.sellPrice} | المجموعة: ${prevItem.specialGroupId || 'عادي'}`,
+              `سعر البيع: ${input.sellPrice} | المجموعة: ${input.specialGroupId || 'عادي'}`,
+              prevItem.branchId
+            ),
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      pushToast('success', `تم تحديث بيانات الصنف "${input.name}" ومزامنة تعريفه مع جميع الفروع.`);
     } else {
       const newItem: InventoryItem = stampSyncMetadata(
         {
@@ -7166,14 +7334,32 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           branchId,
           code: effectiveCode,
           name: input.name.trim(),
+          isArchived: false,
           createdAt: nowIso,
         },
         { userId: ownerUid, branchId, nowIso }
       );
+      const masterEntry = buildMasterCatalogEntry(newItem, {
+        userId: ownerUid,
+        nowIso,
+        unifiedSellPrice: unifiedPricing ? newItem.sellPrice : null,
+        isArchived: false,
+      });
       const itemSubAcc = state.accounts.some((a) => a.id === 'acc-104')
         ? buildChildAccountForItem({ item: newItem, accounts: state.accounts })
         : null;
       setState((prev) => {
+        const synced = upsertMasterItemAcrossBranches({
+          items: [newItem, ...prev.items],
+          masterItems: prev.masterItems || [],
+          branches: prev.branches,
+          master: masterEntry,
+          unifiedItemPricingEnabled: Boolean(prev.settings.unifiedItemPricingEnabled),
+          defaultCostPrice: newItem.costPrice,
+          defaultSellPrice: newItem.sellPrice,
+          defaultReorderLevel: newItem.reorderLevel,
+          makeItemId: (bid) => makeId(`itm-${bid}`),
+        });
         let nextOutbox = enqueueOutboxEntry(prev.syncOutbox, {
           tableName: 'inventory_items',
           operation: 'INSERT',
@@ -7198,7 +7384,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
         return {
           ...prev,
-          items: [newItem, ...prev.items],
+          items: synced.items,
+          masterItems: synced.masterItems,
           accounts: itemSubAcc ? [...prev.accounts, itemSubAcc] : prev.accounts,
           syncOutbox: nextOutbox,
           auditLogs: [
@@ -7209,46 +7396,54 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               newItem.id,
               newItem.name,
               null,
-              `الكود: ${newItem.code} | سعر البيع: ${newItem.sellPrice}`,
+              `الكود: ${newItem.code} | سعر البيع: ${newItem.sellPrice} | عمّم على ${prev.branches.length} فرع`,
               branchId
             ),
             ...prev.auditLogs,
           ],
         };
       });
-      pushToast('success', `تم إضافة الصنف "${newItem.name}".`);
+      pushToast('success', `تم إضافة الصنف "${newItem.name}" وتعميم تعريفه ووحداته على جميع الفروع.`);
     }
     return { ok: true };
   };
 
+  // أرشفة ناعمة للصنف بدلاً من الحذف النهائي (No Hard Delete) — محصورة في الأدمن فقط
   const deleteItem = (id: string) => {
     if (!currentUser) return { ok: false, error: 'غير مصرح.' };
+    if (!canMutateMasterCatalog(currentUser.role)) {
+      return { ok: false, error: 'أرشفة أو إخفاء الأصناف من الدليل المركزي محصور في مدير النظام (الأدمن) فقط.' };
+    }
     const itm = state.items.find((i) => i.id === id);
     if (!itm) return { ok: false, error: 'الصنف غير موجود.' };
-    if (!hasBranchPermission(currentUser, itm.branchId, 'canDelete') || !hasBranchPermission(currentUser, itm.branchId, 'canManageItems')) {
-      return { ok: false, error: 'لا تملك صلاحية حذف الأصناف في هذا الفرع.' };
-    }
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
+    const gid = itm.globalId || itm.code || itm.id;
+    const archivedItem: InventoryItem = { ...itm, isArchived: true, updatedAt: nowIso, syncFlag: 0 };
     setState((prev) => ({
       ...prev,
-      items: prev.items.filter((i) => i.id !== id),
+      items: prev.items.map((i) =>
+        (i.globalId || i.code || i.id) === gid ? { ...i, isArchived: true, updatedAt: nowIso, syncFlag: 0 } : i
+      ),
+      masterItems: (prev.masterItems || []).map((m) =>
+        m.globalId === gid ? { ...m, isArchived: true, updatedAt: nowIso, syncFlag: 0 } : m
+      ),
       syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
         tableName: 'inventory_items',
-        operation: 'DELETE',
+        operation: 'UPDATE',
         recordId: itm.id,
-        globalId: itm.globalId || itm.id,
-        payload: { id: itm.id, globalId: itm.globalId || itm.id, syncFlag: 2 },
+        globalId: gid,
+        payload: archivedItem,
         userId: ownerUid,
         branchId: itm.branchId,
         nowIso,
       }),
       auditLogs: [
-        makeAudit(currentUser, 'delete', 'صنف', itm.id, itm.name, `الكود: ${itm.code}`, 'محذوف', itm.branchId),
+        makeAudit(currentUser, 'update', 'صنف (أرشفة)', itm.id, itm.name, `الكود: ${itm.code}`, 'مؤرشف (No Hard Delete)', itm.branchId),
         ...prev.auditLogs,
       ],
     }));
-    pushToast('info', `تم حذف الصنف "${itm.name}".`);
+    pushToast('info', `تمت أرشفة الصنف "${itm.name}" بأمان دون حذف السجلات التاريخية.`);
     return { ok: true };
   };
 
@@ -8018,32 +8213,57 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const saveWarehouse: StoreContextValue['saveWarehouse'] = (input) => {
     if (!currentUser) return { ok: false, error: 'غير مصرح.' };
-    const branchId = workingBranchId;
-    if (!hasBranchPermission(currentUser, branchId, 'canManageWarehouses')) {
+    const targetBranchId =
+      currentUser.role === 'admin' && input.branchId
+        ? input.branchId
+        : workingBranchId;
+    if (!hasBranchPermission(currentUser, targetBranchId, 'canManageWarehouses')) {
       return { ok: false, error: 'ليست لديك صلاحية إدارة المخازن في هذا الفرع.' };
     }
     if (!input.name.trim()) return { ok: false, error: 'يرجى إدخال اسم المخزن.' };
+    if (!state.branches.some((b) => b.id === targetBranchId)) {
+      return { ok: false, error: 'يرجى اختيار فرع صحيح لربط المخزن به.' };
+    }
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
     const tenantId = resolveTenantId(state);
+    const cleanAssigned = Array.isArray(input.assignedUserIds)
+      ? Array.from(new Set(input.assignedUserIds.filter(Boolean)))
+      : undefined;
 
     if (input.id) {
       const oldWh = state.warehouses.find((w) => w.id === input.id);
       if (!oldWh) return { ok: false, error: 'المخزن غير موجود.' };
+      if (!hasBranchPermission(currentUser, oldWh.branchId, 'canManageWarehouses')) {
+        return { ok: false, error: 'ليست لديك صلاحية تعديل هذا المخزن.' };
+      }
+      if (targetBranchId !== oldWh.branchId) {
+        const hasStock = state.items.some((i) => Number(i.stockByWarehouse[oldWh.id] || 0) !== 0);
+        if (hasStock) {
+          return { ok: false, error: 'لا يمكن نقل مخزن يحتوي على أرصدة أصناف إلى فرع آخر.' };
+        }
+      }
       const updatedWh = stampSyncMetadata(
         {
           ...oldWh,
           ...input,
           id: oldWh.id,
-          branchId: oldWh.branchId,
+          branchId: targetBranchId,
           tenantId,
           name: input.name.trim(),
+          assignedUserIds: cleanAssigned !== undefined ? cleanAssigned : oldWh.assignedUserIds,
         },
-        { userId: ownerUid, branchId: oldWh.branchId, syncFlag: 0, nowIso }
+        { userId: ownerUid, branchId: targetBranchId, syncFlag: 0, nowIso }
       );
       setState((prev) => ({
         ...prev,
-        warehouses: prev.warehouses.map((w) => (w.id === input.id ? updatedWh : w)),
+        warehouses: prev.warehouses.map((w) => {
+          if (w.id === input.id) return updatedWh;
+          if (updatedWh.isPrimary && w.branchId === targetBranchId && w.isPrimary) {
+            return { ...w, isPrimary: false };
+          }
+          return w;
+        }),
         syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
           tableName: 'warehouses',
           operation: 'UPDATE',
@@ -8054,6 +8274,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           branchId: updatedWh.branchId,
           nowIso,
         }),
+        auditLogs: [
+          makeAudit(currentUser, 'update', 'مخزن', updatedWh.id, updatedWh.name, oldWh.name, updatedWh.location, updatedWh.branchId),
+          ...prev.auditLogs,
+        ],
       }));
     } else {
       const created: Warehouse = stampSyncMetadata(
@@ -8061,15 +8285,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...input,
           id: makeId('wh'),
           tenantId,
-          branchId,
+          branchId: targetBranchId,
           name: input.name.trim(),
+          assignedUserIds: cleanAssigned,
           createdAt: nowIso,
         },
-        { userId: ownerUid, branchId, syncFlag: 0, nowIso }
+        { userId: ownerUid, branchId: targetBranchId, syncFlag: 0, nowIso }
       );
       setState((prev) => ({
         ...prev,
-        warehouses: [...prev.warehouses, created],
+        warehouses: [
+          ...prev.warehouses.map((w) =>
+            created.isPrimary && w.branchId === targetBranchId && w.isPrimary
+              ? { ...w, isPrimary: false }
+              : w
+          ),
+          created,
+        ],
         syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
           tableName: 'warehouses',
           operation: 'INSERT',
@@ -8077,16 +8309,55 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           globalId: created.globalId!,
           payload: created,
           userId: ownerUid,
-          branchId,
+          branchId: targetBranchId,
           nowIso,
         }),
         auditLogs: [
-          makeAudit(currentUser, 'create', 'مخزن', created.id, created.name, null, created.location, branchId),
+          makeAudit(currentUser, 'create', 'مخزن', created.id, created.name, null, created.location, targetBranchId),
           ...prev.auditLogs,
         ],
       }));
     }
-    pushToast('success', `تم حفظ المخزن "${input.name}".`);
+    pushToast('success', `تم حفظ المخزن "${input.name.trim()}".`);
+    return { ok: true };
+  };
+
+  const deleteWarehouse: StoreContextValue['deleteWarehouse'] = (id) => {
+    if (!currentUser) return { ok: false, error: 'غير مصرح.' };
+    const wh = state.warehouses.find((w) => w.id === id);
+    if (!wh) return { ok: false, error: 'المخزن غير موجود.' };
+    if (!hasBranchPermission(currentUser, wh.branchId, 'canManageWarehouses')) {
+      return { ok: false, error: 'ليست لديك صلاحية حذف هذا المخزن.' };
+    }
+    const hasStock = state.items.some((i) => Number(i.stockByWarehouse[wh.id] || 0) !== 0);
+    if (hasStock) {
+      return { ok: false, error: 'لا يمكن حذف مخزن يحتوي على أرصدة أصناف — صفّر الرصيد أو انقله أولاً.' };
+    }
+    const usedInInvoices = state.invoices.some((inv) => inv.warehouseId === wh.id);
+    if (usedInInvoices) {
+      return { ok: false, error: 'لا يمكن حذف مخزن مرتبط بفواتير مسجلة.' };
+    }
+    const nowIso = getTrustedIsoTimestamp();
+    const ownerUid = resolveOwnerUserId(state);
+    setState((prev) => ({
+      ...prev,
+      warehouses: prev.warehouses.filter((w) => w.id !== id),
+      syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'warehouses',
+        operation: 'DELETE',
+        recordId: wh.id,
+        globalId: wh.globalId || wh.id,
+        payload: wh,
+        userId: ownerUid,
+        branchId: wh.branchId,
+        nowIso,
+      }),
+      auditLogs: [
+        makeAudit(currentUser, 'delete', 'مخزن', wh.id, wh.name, wh.location, null, wh.branchId),
+        ...prev.auditLogs,
+      ],
+    }));
+    pushToast('info', `تم حذف المخزن "${wh.name}".`);
     return { ok: true };
   };
 
@@ -9660,47 +9931,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         },
         { userId: ownerUid, branchId, nowIso }
       );
-      // Bootstrap dedicated warehouse & cashbox named strictly after this branch
-      const primaryWh: Warehouse = stampSyncMetadata(
-        {
-          id: makeId('wh'),
-          tenantId,
-          branchId,
-          name: `مخزن ${created.name}`,
-          location: created.address || created.city,
-          isPrimary: true,
-          createdAt: nowIso,
-        },
-        { userId: ownerUid, branchId, syncFlag: 0, nowIso }
-      );
-      const primaryCb: Cashbox = stampSyncMetadata(
-        {
-          id: makeId('cb'),
-          tenantId,
-          branchId,
-          name: `صندوق ${created.name}`,
-          openingBalance: 0,
-          balance: 0,
-          isPrimary: true,
-          createdAt: nowIso,
-        },
-        { userId: ownerUid, branchId, syncFlag: 0, nowIso }
-      );
-      const defaultRegion: Region = { id: makeId('reg'), branchId, name: `منطقة ${created.name}` };
-      const defaultGroup: CustomerGroup = {
-        id: makeId('cg'),
-        branchId,
-        code: generateNextGroupCode({
-          branch: created,
-          branchIndex: state.branches.length + 1,
-          existingGroups: state.customerGroups,
-          config: numCfg,
-        }),
-        name: 'أوفياء',
-      };
-
+      // Branch is created cleanly WITHOUT auto-creating a default warehouse or cashbox.
+      // Admin explicitly creates & links warehouses, cashboxes, users, and employees.
       setState((prev) => {
-        let outbox = enqueueOutboxEntry(prev.syncOutbox, {
+        const outbox = enqueueOutboxEntry(prev.syncOutbox, {
           tableName: 'branches',
           operation: 'INSERT',
           recordId: created.id,
@@ -9710,35 +9944,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           branchId: created.id,
           nowIso,
         });
-        outbox = enqueueOutboxEntry(outbox, {
-          tableName: 'warehouses',
-          operation: 'INSERT',
-          recordId: primaryWh.id,
-          globalId: primaryWh.globalId!,
-          payload: primaryWh,
-          userId: ownerUid,
-          branchId: created.id,
-          nowIso,
-        });
-        outbox = enqueueOutboxEntry(outbox, {
-          tableName: 'cashboxes',
-          operation: 'INSERT',
-          recordId: primaryCb.id,
-          globalId: primaryCb.globalId!,
-          payload: primaryCb,
-          userId: ownerUid,
-          branchId: created.id,
-          nowIso,
-        });
         return {
           ...prev,
           branches: created.isMain
             ? [...prev.branches.map((b) => (b.isMain ? { ...b, isMain: false } : b)), created]
             : [...prev.branches, created],
-          warehouses: [...prev.warehouses, primaryWh],
-          cashboxes: [...prev.cashboxes, primaryCb],
-          regions: [...prev.regions, defaultRegion],
-          customerGroups: [...prev.customerGroups, defaultGroup],
           syncOutbox: outbox,
           auditLogs: [
             makeAudit(
@@ -9748,7 +9958,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               created.id,
               created.name,
               null,
-              'فرع مستقل بمخزن وصندوق منفصل',
+              'فرع مستقل — يرجى إنشاء وربط المخازن والصناديق يدوياً',
               created.id
             ),
             ...prev.auditLogs,
@@ -9760,7 +9970,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           void runCloudSyncNow(true);
         }, 120);
       }
-      pushToast('success', `تم إنشاء الفرع "${created.name}" مع مخزن وصندوق مستقلين.`);
+      pushToast(
+        'success',
+        `تم إنشاء الفرع "${created.name}". يمكنك الآن إنشاء وربط المخازن والصناديق والموظفين به يدوياً.`
+      );
       return { ok: true, branch: created };
     }
   };
@@ -11304,7 +11517,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       .map((v) => v.voucherNumber);
     eligible.forEach((emp) => {
       let attendanceAdj = 0;
-      let earnedDaily = 0;
       let attNote = '';
       if (options?.customAdjustments && typeof options.customAdjustments[emp.id] === 'number') {
         attendanceAdj = roundMoney(options.customAdjustments[emp.id]);
@@ -11320,21 +11532,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           hourlyDelayPenalty: state.settings.hourlyDelayPenalty ?? 500,
           employeeVouchers: state.vouchers,
         });
-        earnedDaily = summary.earnedDailyAllowance;
         attendanceAdj = roundMoney(
-          earnedDaily -
-            summary.absenceDeductionAmount -
+          -summary.absenceDeductionAmount -
             summary.halfDayDeductionAmount -
             summary.delayPenaltyAmount -
             summary.excessDailyExpenseDeduction -
             summary.withdrawnThisMonth
         );
       }
-      if (attendanceAdj !== 0 || earnedDaily > 0) {
+      if (attendanceAdj !== 0) {
         attNote =
-          attendanceAdj >= 0
-            ? ` (متبقي مصروف أيام حضور + إضافي: +${attendanceAdj})`
-            : ` (بعد خصم غياب/تأخير/مسحوبات: ${attendanceAdj})`;
+          attendanceAdj > 0
+            ? ` (تسوية مضافة: +${attendanceAdj})`
+            : ` (بعد خصم غياب/تأخير/زيادة خرج/سلف: ${attendanceAdj})`;
       }
 
       const net = Math.max(0, roundMoney(emp.baseSalary + emp.allowances - emp.deductions + attendanceAdj));
@@ -13769,11 +13979,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setCurrentUserId(matchedUser.id);
       setActiveBranchIdState(effectiveLockedBranch || targetBranchId);
       setActiveNav('dashboard');
-      try {
-        localStorage.setItem(SESSION_KEY, matchedUser.id);
-      } catch {
-        // ignore
-      }
       pushToast(
         'success',
         `تم تحميل قاعدة البيانات (${parsed.settings.companyName}) وتسجيل دخول ${matchedUser.fullName} بنجاح.`
@@ -14581,11 +14786,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setCurrentUserId(matchedUser.id);
     setActiveBranchIdState(isBranchDevice ? branch.id : 'all');
     setActiveNav('dashboard');
-    try {
-      localStorage.setItem(SESSION_KEY, matchedUser.id);
-    } catch {
-      // ignore
-    }
     pushToast(
       'success',
       `تم تفعيل الفرع (${branch.name}) وربطه بالبريد الموحّد (${pkg.orgSyncEmail}) بنجاح — يعمل الآن بدون إنترنت!`
@@ -15490,6 +15690,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         toggleOwnerBroadcastAd,
         deleteOwnerBroadcastAd,
         runSyncRepair,
+        activateCloudSyncGrant,
         login,
         loginEmployee,
         registerOwner,
@@ -15530,6 +15731,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         saveSpecialGroup,
         deleteSpecialGroup,
         saveWarehouse,
+        deleteWarehouse,
         saveCustomer,
         deleteCustomer,
         saveSupplier,

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
@@ -60,6 +60,8 @@ export function AlertsCenterView() {
     activeBranchId,
     todayIso,
     jumpToRecord,
+    deepLink,
+    clearDeepLink,
     upsertAlertAction,
     reopenAlertAction,
     createVoucher,
@@ -74,6 +76,16 @@ export function AlertsCenterView() {
   const canAdjustCashbox = isAdmin || hasPermission(currentUser, 'canManageCashboxes');
 
   const [activeTab, setActiveTab] = useState<AlertsCenterTab>('all');
+
+  useEffect(() => {
+    if (deepLink?.nav === 'alerts_center' && deepLink.tab) {
+      const targetTab = deepLink.tab as AlertsCenterTab;
+      if (TABS.some((t) => t.id === targetTab)) {
+        setActiveTab(targetTab);
+      }
+      clearDeepLink();
+    }
+  }, [deepLink, clearDeepLink]);
   const [sortMode, setSortMode] = useState<AlertsSortMode>('severity');
   const [search, setSearch] = useState('');
   const [branchFilter, setBranchFilter] = useState<string>(isAdmin ? activeBranchId : currentUser?.branchId || 'all');
@@ -84,6 +96,40 @@ export function AlertsCenterView() {
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [showFilters, setShowFilters] = useState(false);
+  const [readAlertKeys, setReadAlertKeys] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`alkahlani_read_alert_keys_${currentUser?.id || 'anon'}`);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const readKeySet = useMemo(() => new Set(readAlertKeys), [readAlertKeys]);
+  const markAlertRead = (key: string) => {
+    setReadAlertKeys((prev) => {
+      if (prev.includes(key)) return prev;
+      const next = [...prev, key];
+      try {
+        localStorage.setItem(`alkahlani_read_alert_keys_${currentUser?.id || 'anon'}`, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    window.dispatchEvent(new CustomEvent('alkahlani:alerts-read'));
+  };
+  const markAllVisibleAlertsRead = () => {
+    const keys = allAlerts.map((a) => a.alertKey);
+    const merged = Array.from(new Set([...readAlertKeys, ...keys]));
+    setReadAlertKeys(merged);
+    try {
+      localStorage.setItem(`alkahlani_read_alert_keys_${currentUser?.id || 'anon'}`, JSON.stringify(merged));
+    } catch {
+      // ignore
+    }
+    window.dispatchEvent(new CustomEvent('alkahlani:alerts-read'));
+    pushToast('success', 'تم تحديد جميع التنبيهات كمقروءة وإخفاء عداد الجرس.');
+  };
 
   // Action modals
   const [followUp, setFollowUp] = useState<{
@@ -371,6 +417,15 @@ export function AlertsCenterView() {
             <span className="px-2 py-0.5 rounded-[2px] border border-slate-200 bg-slate-50 dark:bg-slate-800 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-bold">
               إجمالي المتأخرات: <span className="font-mono">{formatMoney(totalOverdueAmount, symbol)}</span>
             </span>
+            <button
+              type="button"
+              data-testid="alerts-mark-all-read-btn"
+              onClick={markAllVisibleAlertsRead}
+              className="px-2.5 py-0.5 rounded-[2px] bg-[#0f3b6f] hover:bg-[#1b59a3] text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              <span>تحديد الكل كمقروء</span>
+            </button>
           </div>
         </div>
 
@@ -545,14 +600,16 @@ export function AlertsCenterView() {
                 <div
                   key={item.alertKey}
                   data-testid={`alert-row-${item.category}`}
-                  className={`p-2.5 sm:px-3 transition-colors ${
-                    item.isBrokenPromise
-                      ? 'bg-red-50/80 dark:bg-red-950/30 border-r-4 border-r-red-600'
-                      : item.severity === 'critical' && !isClosed
-                        ? 'bg-red-50/30 dark:bg-red-950/15 border-r-4 border-r-red-500'
-                        : item.effectiveStatus === 'promised'
-                          ? 'bg-amber-50/40 dark:bg-amber-950/15 border-r-4 border-r-amber-500'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                  className={`p-3 sm:px-3.5 transition-colors ${
+                    readKeySet.has(item.alertKey)
+                      ? 'opacity-65 bg-slate-50/40 dark:bg-slate-900/40'
+                      : item.isBrokenPromise
+                        ? 'bg-red-50/85 dark:bg-red-950/35 ring-1 ring-inset ring-red-200/80 dark:ring-red-900/60'
+                        : item.severity === 'critical' && !isClosed
+                          ? 'bg-red-50/40 dark:bg-red-950/20'
+                          : item.effectiveStatus === 'promised'
+                            ? 'bg-amber-50/50 dark:bg-amber-950/20'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                   }`}
                 >
                   <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2">
@@ -756,6 +813,7 @@ export function AlertsCenterView() {
                                 jumpToRecord({
                                   nav: item.targetNav,
                                   tab: item.targetTab,
+                                  branchId: item.branchId,
                                   recordId: item.targetRecordId,
                                 })
                               }
@@ -786,6 +844,17 @@ export function AlertsCenterView() {
                             </>
                           )}
 
+                          {!readKeySet.has(item.alertKey) && (
+                            <button
+                              type="button"
+                              onClick={() => markAlertRead(item.alertKey)}
+                              data-testid="alert-mark-read-btn"
+                              className="erp-btn px-2 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>تم / مقروء</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => openSnooze(item)}

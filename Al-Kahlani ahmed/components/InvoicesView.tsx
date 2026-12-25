@@ -18,6 +18,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Star,
   Trash2,
   Wallet,
   X,
@@ -33,6 +34,7 @@ import {
   hasPermission,
 } from '../utils/erpHelpers';
 import {
+  filterWarehousesForUser,
   generateNextSmartCode,
   getResolvedNumbering,
   hasBranchPermission,
@@ -58,6 +60,16 @@ import {
   scopeByBranch,
 } from '../utils/rules';
 import { AutocompleteSelect, type AutocompleteOption } from './ui/AutocompleteSelect';
+import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
+import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
+import {
+  formatEnglishDateTime,
+  groupRecordsByDay,
+  isDateInRange,
+  resolveDateRangePreset,
+  type DateRangePreset,
+} from '../utils/dateFilterHelpers';
+import { computeUnitPriceFromBase } from '../utils/inventoryUnitsService';
 
 interface InvoicesViewProps {
   invoiceType: InvoiceType;
@@ -75,6 +87,9 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     state,
     currentUser,
     activeBranchId,
+    setActiveBranchId,
+    setActiveNav,
+    jumpToRecord,
     workingBranchId,
     todayIso,
     deepLink,
@@ -84,6 +99,7 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     deleteInvoice,
     createVoucher,
     logCustomerMessage,
+    updateSettings,
     pushToast,
   } = useStore();
 
@@ -115,10 +131,11 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
   const [cashboxId, setCashboxId] = useState('');
   const [selectedItemId, setSelectedItemId] = useState('');
   const [selectedUnitName, setSelectedUnitName] = useState('');
-  const [qtyInput, setQtyInput] = useState('1');
+  const [qtyInput, setQtyInput] = useState('');
+  const [bonusInput, setBonusInput] = useState('');
   const [priceInput, setPriceInput] = useState('');
   const [lines, setLines] = useState<InvoiceLine[]>([]);
-  const [discountInput, setDiscountInput] = useState('0');
+  const [discountInput, setDiscountInput] = useState('');
   const [quickReceiptInput, setQuickReceiptInput] = useState('');
   const [notes, setNotes] = useState('');
   const [formError, setFormError] = useState('');
@@ -126,10 +143,37 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
   const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
   const [overrideNote, setOverrideNote] = useState('');
   const [searchList, setSearchList] = useState('');
+  const [datePreset, setDatePreset] = useState<DateRangePreset>('this_month');
+  const [fromDate, setFromDate] = useState(() => resolveDateRangePreset('this_month', todayIso).fromDate);
+  const [toDate, setToDate] = useState(() => resolveDateRangePreset('this_month', todayIso).toDate);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [previewPaper, setPreviewPaper] = useState<'a4' | 'a5' | 'thermal80' | 'thermal58'>(
+    () => state.settings.defaultPrintPaper || 'a4'
+  );
   const [inspectedInvoice, setInspectedInvoice] = useState<Invoice | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [navRecordIdx, setNavRecordIdx] = useState<number>(-1);
+  // Mobile-first ERP modals
+  const [addItemModalOpen, setAddItemModalOpen] = useState(false);
+  const [hideModalAfterSave, setHideModalAfterSave] = useState(false);
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [favoritesModalOpen, setFavoritesModalOpen] = useState(false);
+  const [lineOptionsTarget, setLineOptionsTarget] = useState<InvoiceLine | null>(null);
+  const [lineEditQty, setLineEditQty] = useState('');
+  const [lineEditPrice, setLineEditPrice] = useState('');
+  const discountInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!addItemModalOpen && !favoritesModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (addItemModalOpen) setAddItemModalOpen(false);
+        if (favoritesModalOpen) setFavoritesModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [addItemModalOpen, favoritesModalOpen]);
 
   const isCustomerDoc = invoiceType === 'sale' || invoiceType === 'sale_return';
   const isSale = invoiceType === 'sale';
@@ -194,8 +238,12 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
   const workingBranch = state.branches.find((b) => b.id === workingBranchId);
 
   const branchWarehouses = useMemo(
-    () => state.warehouses.filter((w) => w.branchId === workingBranchId),
-    [state.warehouses, workingBranchId]
+    () =>
+      filterWarehousesForUser(
+        state.warehouses.filter((w) => w.branchId === workingBranchId),
+        currentUser
+      ),
+    [state.warehouses, workingBranchId, currentUser]
   );
   const branchCashboxes = useMemo(
     () => state.cashboxes.filter((cb) => cb.branchId === workingBranchId),
@@ -223,9 +271,10 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     setPartyId('');
     setSelectedItemId('');
     setPriceInput('');
-    setQtyInput('1');
+    setQtyInput('');
+    setBonusInput('');
     setLines([]);
-    setDiscountInput('0');
+    setDiscountInput('');
     setQuickReceiptInput('');
     setNotes('');
     setFormError('');
@@ -462,9 +511,46 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     });
     setSelectedItemId('');
     setSelectedUnitName('');
-    setQtyInput('1');
+    setQtyInput('');
+    setBonusInput('');
     setPriceInput('');
+    setBarcodeInput('');
     setFormError('');
+    if (addItemModalOpen && hideModalAfterSave) {
+      setAddItemModalOpen(false);
+    }
+  };
+
+  const handleBarcodeSubmit = (rawCode: string) => {
+    const code = rawCode.trim().toLowerCase();
+    if (!code) return;
+    const matched = branchItems.find(
+      (it) =>
+        (it.barcode || '').toLowerCase() === code ||
+        it.code.toLowerCase() === code ||
+        (it.extraUnits || []).some((u) => (u.barcode || '').toLowerCase() === code)
+    );
+    if (!matched) {
+      pushToast('warning', `لم يتم العثور على صنف بالباركود: ${rawCode}`);
+      return;
+    }
+    const extraMatch = (matched.extraUnits || []).find(
+      (u) => (u.barcode || '').toLowerCase() === code
+    );
+    setSelectedItemId(matched.id);
+    if (extraMatch) {
+      setSelectedUnitName(extraMatch.unitName);
+      setPriceInput(
+        String(
+          computeUnitPriceFromBase(matched, extraMatch.unitName, isCustomerDoc ? 'sell' : 'cost')
+        )
+      );
+    } else {
+      setSelectedUnitName(matched.unit);
+      setPriceInput(String(isCustomerDoc ? matched.sellPrice : matched.costPrice));
+    }
+    setBarcodeInput('');
+    setAddItemModalOpen(true);
   };
 
   const handleAddLine = () => {
@@ -565,10 +651,11 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     setPartyId('');
     setSelectedItemId('');
     setSelectedUnitName('');
-    setQtyInput('1');
+    setQtyInput('');
+    setBonusInput('');
     setPriceInput('');
     setLines([]);
-    setDiscountInput('0');
+    setDiscountInput('');
     setQuickReceiptInput('');
     setNotes('');
     setFormError('');
@@ -607,7 +694,7 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     state.invoices,
   ]);
 
-  const handleSaveInvoice = () => {
+  const handleSaveInvoice = (explicitPrint = false) => {
     setFormError('');
     const partyName =
       partyId === 'cash_customer'
@@ -642,9 +729,20 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
       return;
     }
     if (res.invoice) {
-      setPreviewInvoice(res.invoice);
+      const shouldPrint = Boolean(explicitPrint || state.settings.autoPrintAfterSave);
+      if (shouldPrint) {
+        setPreviewPaper(state.settings.defaultPrintPaper || 'a4');
+        setPreviewInvoice(res.invoice);
+        setTimeout(() => window.print(), 250);
+      } else {
+        pushToast('success', `تم حفظ الفاتورة رقم ${res.invoice.invoiceNumber} بنجاح.`);
+      }
     }
     handleNewInvoice();
+  };
+
+  const handleSaveAndPrint = () => {
+    handleSaveInvoice(true);
   };
 
   const scopedInvoices = useMemo(() => {
@@ -654,7 +752,7 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
       activeBranchId,
       currentUser.role,
       currentUser.branchId
-    );
+    ).filter((i) => isDateInRange(i.date, fromDate, toDate));
     const q = searchList.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -663,7 +761,12 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
         i.partyName.toLowerCase().includes(q) ||
         i.date.includes(q)
     );
-  }, [state.invoices, invoiceType, activeBranchId, currentUser, searchList]);
+  }, [state.invoices, invoiceType, activeBranchId, currentUser, searchList, fromDate, toDate]);
+
+  const groupedScopedInvoices = useMemo(
+    () => groupRecordsByDay(scopedInvoices, (inv) => inv.date),
+    [scopedInvoices]
+  );
 
   const scopedAllTypeInvoices = useMemo(() => {
     if (!currentUser) return [];
@@ -816,16 +919,38 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     <div className="space-y-2.5 w-full max-w-full overflow-x-hidden">
       {/* Compact Rounded Card Shell (mobile-first, matches attached layout across sales/purchases/returns) */}
       <div className="space-y-2.5 no-print">
+        <AdminBranchScopeBar
+          isAdmin={currentUser.role === 'admin'}
+          branches={state.branches}
+          value={currentUser.role === 'admin' ? activeBranchId : currentUser.branchId}
+          onChange={(bid) => setActiveBranchId(bid)}
+          sectionLabel={getInvoiceTypeLabel(invoiceType)}
+          onOpenReports={() =>
+            jumpToRecord({
+              nav: 'reports',
+              tab:
+                invoiceType === 'purchase' || invoiceType === 'purchase_return'
+                  ? 'supplier_statement'
+                  : 'daily_sales',
+              branchId: currentUser.role === 'admin' ? activeBranchId : currentUser.branchId,
+            })
+          }
+          reportsLabel={
+            invoiceType === 'purchase' || invoiceType === 'purchase_return'
+              ? 'كشف المشتريات والموردين'
+              : 'كشف المبيعات'
+          }
+        />
         {/* ROW 1: Compact Action Toolbar Card + Record Navigator */}
         <div
           data-testid="invoices-kpi-grid"
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 shadow-sm space-y-2"
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 shadow-xs space-y-1.5"
         >
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1 overflow-x-auto flex-nowrap sm:flex-wrap pb-0.5 sm:pb-0">
             <span
-              className={`px-2.5 py-1 text-[11px] font-display font-extrabold rounded-lg inline-flex items-center gap-1 ${docAccentBadge}`}
+              className={`px-2 py-0.5 text-[10.5px] sm:text-[11px] font-display font-extrabold rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${docAccentBadge}`}
             >
-              <FileText className="w-3.5 h-3.5" />
+              <FileText className="w-3 h-3" />
               {getInvoiceTypeLabel(invoiceType)}
             </span>
 
@@ -838,35 +963,81 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                 setSelectedLineId(null);
                 handleNewInvoice();
               }}
-              className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+              className="h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[10.5px] font-bold cursor-pointer whitespace-nowrap shrink-0"
             >
-              <RotateCcw className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-              <span>F2 جديد</span>
+              <RotateCcw className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
+              <span className="sm:hidden">جديد</span>
+              <span className="hidden sm:inline">F2 جديد</span>
             </button>
 
             <button
               type="button"
-              onClick={handleSaveInvoice}
+              onClick={() => handleSaveInvoice(false)}
               disabled={viewMode !== 'form'}
-              className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer disabled:opacity-45"
+              className="erp-btn-save h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
             >
-              <Save className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
-              <span>F5 حفظ</span>
+              <Save className="w-3 h-3" />
+              <span>حفظ</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="invoice-save-and-print-btn"
+              onClick={handleSaveAndPrint}
+              disabled={viewMode !== 'form'}
+              className="h-7 px-2 rounded-[5px] bg-amber-500 hover:bg-amber-600 text-slate-950 border border-amber-600/40 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-3 h-3" />
+              <span className="sm:hidden">طباعة</span>
+              <span className="hidden sm:inline">حفظ وطباعة</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="invoice-auto-print-toggle"
+              onClick={() =>
+                updateSettings({ autoPrintAfterSave: !state.settings.autoPrintAfterSave })
+              }
+              title="تفعيل أو إلغاء فتح الطباعة الفورية بعد الحفظ"
+              className={`h-7 px-2 rounded-[5px] border inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                state.settings.autoPrintAfterSave
+                  ? 'bg-[#eef4fb] dark:bg-sky-950/60 border-[#1b59a3] text-[#0f3b6f] dark:text-sky-300'
+                  : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <span className="sm:hidden">
+                تلقائي: {state.settings.autoPrintAfterSave ? 'نعم' : 'لا'}
+              </span>
+              <span className="hidden sm:inline">
+                طباعة تلقائية: {state.settings.autoPrintAfterSave ? 'مفعّلة' : 'مغلقة'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('form');
+                setTimeout(() => discountInputRef.current?.focus(), 60);
+              }}
+              className="h-7 px-2 rounded-[5px] border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <span>خصم</span>
             </button>
 
             <button
               type="button"
               onClick={() => setViewMode(viewMode === 'form' ? 'datasheet' : 'form')}
-              className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+              className="h-7 px-2 rounded-[5px] border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
             >
               {viewMode === 'form' ? (
                 <>
-                  <Search className="w-3.5 h-3.5 text-[#1b59a3] dark:text-sky-400" />
-                  <span>F7 بحث / السجل ({scopedInvoices.length})</span>
+                  <Search className="w-3 h-3 text-[#1b59a3] dark:text-sky-400" />
+                  <span className="sm:hidden">السجل ({scopedInvoices.length})</span>
+                  <span className="hidden sm:inline">F7 بحث / السجل ({scopedInvoices.length})</span>
                 </>
               ) : (
                 <>
-                  <FileText className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <FileText className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
                   <span>العودة للفاتورة</span>
                 </>
               )}
@@ -881,9 +1052,9 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   setLines((prev) => prev.filter((x) => x.id !== selectedLineId));
                   setSelectedLineId(null);
                 }}
-                className="h-7 px-2.5 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer disabled:opacity-45"
+                className="h-7 px-2 rounded-md border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 text-[10.5px] sm:text-[11px] font-bold cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <Trash2 className="w-3 h-3" />
                 <span>حذف بند</span>
               </button>
             )}
@@ -897,9 +1068,9 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                     scopedAllTypeInvoices[navRecordIdx >= 0 ? navRecordIdx : 0];
                   if (target) setPreviewInvoice(target);
                 }}
-                className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+                className="h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-[10.5px] sm:text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Printer className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300" />
+                <Printer className="w-3 h-3 text-slate-700 dark:text-slate-300" />
                 <span>{inspectedInvoice ? `طباعة ${inspectedInvoice.invoiceNumber}` : 'طباعة آخر سند'}</span>
               </button>
             )}
@@ -1053,12 +1224,12 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
               </div>
             )}
             {/* CARD 1: بيانات الفاتورة */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 shadow-sm space-y-2.5 text-xs">
-              <div className="text-xs font-display font-extrabold text-slate-900 dark:text-slate-100">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-2.5 shadow-xs space-y-2 text-xs">
+              <div className="text-[11px] font-display font-extrabold text-slate-800 dark:text-slate-100">
                 بيانات الفاتورة
               </div>
 
-              <div className="grid grid-cols-2 md:grid-cols-12 gap-2.5 items-center">
+              <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-center">
                 <div className="col-span-1 md:col-span-3 flex items-center gap-1.5">
                   <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
                     رقم الفاتورة:
@@ -1109,40 +1280,48 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                       required
                     />
                   </div>
+                  <button
+                    type="button"
+                    title={isCustomerDoc ? 'إضافة عميل جديد' : 'إضافة مورد جديد'}
+                    aria-label={isCustomerDoc ? 'إضافة عميل جديد' : 'إضافة مورد جديد'}
+                    onClick={() => setActiveNav('parties')}
+                    className="h-8 w-8 rounded-lg border border-[#1b59a3]/40 bg-[#eef4fb] dark:bg-slate-800 text-[#0f3b6f] dark:text-sky-300 inline-flex items-center justify-center shrink-0 cursor-pointer hover:bg-[#dce8f8]"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-2.5 items-center">
-                <div className="sm:col-span-1 md:col-span-4 flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5">
-                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
-                    المستخدم / المندوب:
-                  </span>
-                  <div className="h-8 px-2.5 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center text-[11px] font-semibold text-slate-900 dark:text-slate-100">
+              <div
+                data-testid="invoice-meta-compact-row"
+                className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800"
+              >
+                <div className="flex items-center gap-1 h-7 px-2 max-w-[146px] min-w-0 rounded-[5px] border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px]">
+                  <span className="font-bold text-slate-500 dark:text-slate-400 shrink-0">المستخدم:</span>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
                     {currentUser.fullName}
-                  </div>
-                </div>
-
-                <div className="sm:col-span-1 md:col-span-3 flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5">
-                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
-                    الفرع:
                   </span>
-                  <div className="h-8 px-2.5 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center text-[11px] font-semibold text-slate-900 dark:text-slate-100">
-                    {workingBranch?.name}
-                  </div>
                 </div>
 
-                <div className="sm:col-span-2 md:col-span-3 flex items-center gap-1.5">
+                <div className="flex items-center gap-1 h-7 px-2 max-w-[146px] min-w-0 rounded-[5px] border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px]">
+                  <span className="font-bold text-slate-500 dark:text-slate-400 shrink-0">الفرع:</span>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {workingBranch?.name}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 h-7 max-w-[148px] min-w-0">
                   <label
                     htmlFor="invoice-warehouse"
-                    className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+                    className="text-[11px] font-bold text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0"
                   >
-                    المخزن <span className="text-red-600">*</span>
+                    المخزن:
                   </label>
                   <select
                     id="invoice-warehouse"
                     value={warehouseId}
                     onChange={(e) => setWarehouseId(e.target.value)}
-                    className="h-8 px-2 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold"
+                    className="h-7 px-1.5 w-full min-w-[84px] max-w-[104px] rounded-[5px] border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-semibold"
                   >
                     {branchWarehouses.map((w) => (
                       <option key={w.id} value={w.id}>
@@ -1152,10 +1331,8 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   </select>
                 </div>
 
-                <div className="sm:col-span-2 md:col-span-2 flex items-center md:justify-end">
-                  <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                    {getInvoiceTypeLabel(invoiceType)} ({paymentMethod === 'cash' ? 'نقدي' : 'آجل على الذمة'})
-                  </span>
+                <div className="flex items-center h-7 px-2 max-w-[130px] rounded-[5px] bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+                  {paymentMethod === 'cash' ? 'نقدي' : 'آجل على الذمة'}
                 </div>
               </div>
 
@@ -1191,25 +1368,25 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                       data-testid="invoice-live-debt-bar"
                       className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5"
                     >
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
-                        <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 px-2 py-1.5">
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10.5px]">
+                        <div className="rounded-md bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 px-2 py-1">
+                          <div className="text-[9.5px] text-slate-500 dark:text-slate-400">
                             {isCustomerDoc ? 'الدين قبل الفاتورة' : 'الرصيد السابق'}
                           </div>
                           <div className="font-mono font-bold text-slate-900 dark:text-white num" data-testid="invoice-debt-before">
                             {formatMoney(party.balance, symbol)}
                           </div>
                         </div>
-                        <div className="rounded-lg bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 px-2 py-1.5">
-                          <div className="text-[10px] text-amber-800 dark:text-amber-300">
+                        <div className="rounded-md bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 px-2 py-1">
+                          <div className="text-[9.5px] text-amber-800 dark:text-amber-300">
                             قيمة الفاتورة
                           </div>
                           <div className="font-mono font-bold text-amber-900 dark:text-amber-200 num" data-testid="invoice-debt-delta">
                             {partyDelta >= 0 ? '+' : ''}{formatMoney(partyDelta, symbol)}
                           </div>
                         </div>
-                        <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/60 px-2 py-1.5">
-                          <div className="text-[10px] text-emerald-800 dark:text-emerald-300">
+                        <div className="rounded-md bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/60 px-2 py-1">
+                          <div className="text-[9.5px] text-emerald-800 dark:text-emerald-300">
                             واصل فوري
                           </div>
                           <div className="font-mono font-bold text-emerald-800 dark:text-emerald-200 num">
@@ -1217,13 +1394,13 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                           </div>
                         </div>
                         <div
-                          className={`rounded-lg border px-2 py-1.5 ${
+                          className={`rounded-md border px-2 py-1 ${
                             deltaDisplay > 0
                               ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-300 dark:border-sky-700'
                               : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700'
                           }`}
                         >
-                          <div className="text-[10px] text-[#154682] dark:text-sky-300 font-semibold">
+                          <div className="text-[9.5px] text-[#154682] dark:text-sky-300 font-semibold">
                             {isCustomerDoc ? 'الدين بعد الفاتورة' : 'الرصيد بعد الفاتورة'}
                           </div>
                           <div
@@ -1270,27 +1447,63 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
             </div>
 
             {/* CARD 2: إضافة صنف (Unit ALWAYS prominently BEFORE Quantity so price & total calculate accurately!) */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 shadow-sm space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-display font-extrabold text-slate-900 dark:text-slate-100">
-                  إضافة صنف
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-2 shadow-xs space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-1.5 flex-nowrap">
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="hidden sm:inline text-[11px] font-display font-extrabold text-slate-800 dark:text-slate-100 ml-1">
+                    إضافة صنف
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="open-add-item-modal-btn"
+                    onClick={() => setAddItemModalOpen(true)}
+                    className="h-7 px-2 rounded-md bg-[#0f3b6f] hover:bg-[#154b8c] text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span className="sm:hidden">صنف</span>
+                    <span className="hidden sm:inline">نافذة إضافة صنف</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="open-favorites-modal-btn"
+                    onClick={() => setFavoritesModalOpen(true)}
+                    className="h-7 px-2 rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Star className="w-3 h-3" />
+                    <span>المفضلة</span>
+                  </button>
                 </div>
-                {selectedItem && (
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold">
-                    المتاح بالمخزن:{' '}
-                    <strong className="font-mono">
-                      {(() => {
-                        const effName = selectedUnitName || selectedItem.unit;
-                        const ex = (selectedItem.extraUnits || []).find((u) => u.unitName === effName);
-                        const pf = effName === selectedItem.unit ? 1 : ex && ex.packFactor > 0 ? ex.packFactor : 1;
-                        return pf > 1
-                          ? `${roundMoney(selectedItemStock / pf)} ${effName} (${selectedItemStock} ${selectedItem.unit})`
-                          : `${selectedItemStock} ${selectedItem.unit}`;
-                      })()}
-                    </strong>
-                    {selectedItem.code ? ` · كود: ${selectedItem.code}` : ''}
-                  </div>
-                )}
+                <div className="flex items-center gap-1.5 flex-1 sm:flex-none min-w-0 justify-end">
+                  <input
+                    type="text"
+                    value={barcodeInput}
+                    onChange={(e) => setBarcodeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleBarcodeSubmit(barcodeInput);
+                      }
+                    }}
+                    placeholder="قارئ الباركود / الكود..."
+                    aria-label="باركود الصنف"
+                    className="h-7 px-2 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[11px] font-mono flex-1 min-w-0 sm:w-44"
+                  />
+                  {selectedItem && (
+                    <div className="hidden md:block text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold whitespace-nowrap">
+                      المتاح:{' '}
+                      <strong className="font-mono">
+                        {(() => {
+                          const effName = selectedUnitName || selectedItem.unit;
+                          const ex = (selectedItem.extraUnits || []).find((u) => u.unitName === effName);
+                          const pf = effName === selectedItem.unit ? 1 : ex && ex.packFactor > 0 ? ex.packFactor : 1;
+                          return pf > 1
+                            ? `${roundMoney(selectedItemStock / pf)} ${effName}`
+                            : `${selectedItemStock} ${selectedItem.unit}`;
+                        })()}
+                      </strong>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Row 1: Item Selector */}
@@ -1314,12 +1527,12 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                 </div>
               </div>
 
-              {/* Row 2: UNIT (FIRST!) -> QUANTITY -> PRICE -> TOTAL */}
-              <div className="grid grid-cols-2 sm:grid-cols-12 gap-2 items-center">
-                <div className="col-span-1 sm:col-span-3 flex items-center gap-1.5">
+              {/* Row 2: UNIT (FIRST!) -> QUANTITY -> PRICE -> TOTAL -> Compact Add Button */}
+              <div className="grid grid-cols-2 sm:grid-cols-12 gap-1.5 items-center">
+                <div className="col-span-1 sm:col-span-3 flex items-center gap-1">
                   <label
                     htmlFor="invoice-item-unit"
-                    className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+                    className="text-[10.5px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
                   >
                     الوحدة <span className="text-red-600">*</span>
                   </label>
@@ -1332,25 +1545,14 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                       if (!selectedItem) return;
                       const nextUnit = e.target.value;
                       setSelectedUnitName(nextUnit);
-                      if (nextUnit === selectedItem.unit) {
-                        setPriceInput(
-                          String(isCustomerDoc ? selectedItem.sellPrice : selectedItem.costPrice)
-                        );
-                      } else {
-                        const ex = (selectedItem.extraUnits || []).find(
-                          (u) => u.unitName === nextUnit
-                        );
-                        if (ex) {
-                          const nextPrice = isCustomerDoc
-                            ? ex.sellPrice > 0
-                              ? ex.sellPrice
-                              : roundMoney(selectedItem.sellPrice * ex.packFactor)
-                            : roundMoney(selectedItem.costPrice * ex.packFactor);
-                          setPriceInput(String(nextPrice));
-                        }
-                      }
+                      const nextPrice = computeUnitPriceFromBase(
+                        selectedItem,
+                        nextUnit,
+                        isCustomerDoc ? 'sell' : 'cost'
+                      );
+                      setPriceInput(String(nextPrice));
                     }}
-                    className="h-9 px-2 w-full rounded-lg border-2 border-emerald-500/70 dark:border-emerald-500/60 bg-emerald-50/40 dark:bg-emerald-950/30 text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-50 disabled:border-slate-300 disabled:bg-slate-50"
+                    className="h-8 px-1.5 w-full rounded-md border border-emerald-500/80 dark:border-emerald-500/60 bg-emerald-50/40 dark:bg-emerald-950/30 text-[11px] font-bold text-slate-900 dark:text-slate-100 disabled:opacity-50 disabled:border-slate-300 disabled:bg-slate-50"
                   >
                     {!selectedItem ? (
                       <option value="">اختر الصنف أولاً</option>
@@ -1367,12 +1569,12 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   </select>
                 </div>
 
-                <div className="col-span-1 sm:col-span-3 flex items-center gap-1.5">
+                <div className="col-span-1 sm:col-span-2 flex items-center gap-1">
                   <label
                     htmlFor="invoice-item-qty"
-                    className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+                    className="text-[10.5px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
                   >
-                    الكمية:
+                    الكمية
                   </label>
                   <input
                     id="invoice-item-qty"
@@ -1380,17 +1582,18 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                     min="0.01"
                     step="any"
                     value={qtyInput}
+                    placeholder="الكمية"
                     onChange={(e) => setQtyInput(e.target.value)}
-                    className="h-9 px-2 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-center font-mono font-bold text-xs"
+                    className="h-8 px-1.5 w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-center font-mono font-bold text-xs placeholder:text-slate-400 placeholder:font-normal"
                   />
                 </div>
 
-                <div className="col-span-1 sm:col-span-3 flex items-center gap-1.5">
+                <div className="col-span-1 sm:col-span-2 flex items-center gap-1">
                   <label
                     htmlFor="invoice-item-price"
-                    className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+                    className="text-[10.5px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
                   >
-                    السعر:
+                    السعر
                   </label>
                   <input
                     id="invoice-item-price"
@@ -1399,34 +1602,34 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                     step="any"
                     value={priceInput}
                     onChange={(e) => setPriceInput(e.target.value)}
-                    placeholder="0.00"
-                    className="h-9 px-2 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-center font-mono font-bold text-xs"
+                    placeholder="السعر"
+                    className="h-8 px-1.5 w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-center font-mono font-bold text-xs placeholder:text-slate-400 placeholder:font-normal"
                   />
                 </div>
 
-                <div className="col-span-1 sm:col-span-3 flex items-center gap-1.5">
-                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
-                    الإجمالي:
-                  </span>
-                  <input
-                    type="text"
-                    readOnly
-                    aria-label="إجمالي البند"
-                    value={liveLinePreviewTotal > 0 ? liveLinePreviewTotal.toLocaleString('en-US') : '0'}
-                    className="h-9 px-2 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-center font-mono font-bold text-xs text-slate-900 dark:text-white"
-                  />
+                <div className="col-span-2 sm:col-span-5 flex items-center gap-1.5">
+                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                    <span className="text-[10.5px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
+                      الإجمالي
+                    </span>
+                    <input
+                      type="text"
+                      readOnly
+                      aria-label="إجمالي البند"
+                      value={liveLinePreviewTotal > 0 ? liveLinePreviewTotal.toLocaleString('en-US') : '0'}
+                      className="h-8 px-1.5 w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-center font-mono font-bold text-xs text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddLine}
+                    className="h-8 px-3.5 sm:px-5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>إضافة</span>
+                  </button>
                 </div>
               </div>
-
-              {/* Row 3: Full-width Emerald Add Button */}
-              <button
-                type="button"
-                onClick={handleAddLine}
-                className="w-full h-9 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 shadow-sm cursor-pointer transition-colors"
-              >
-                <Plus className="w-4 h-4" />
-                <span>أضف</span>
-              </button>
 
               {ruleBanner && (
                 <div
@@ -1462,27 +1665,27 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
             </div>
 
             {/* CARD 3: جدول الأصناف */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-sm overflow-hidden">
-              <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <span className="text-xs font-display font-extrabold text-slate-900 dark:text-slate-100">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xs overflow-hidden">
+              <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <span className="text-[11px] font-display font-extrabold text-slate-800 dark:text-slate-100">
                   جدول الأصناف
                 </span>
-                <span className="text-[11px] font-mono text-slate-500">
+                <span className="text-[10.5px] font-mono text-slate-500">
                   {lines.length} صنف
                 </span>
               </div>
-              <div className={`overflow-x-auto max-h-[340px] overflow-y-auto ${lines.length > 0 ? 'min-h-[140px]' : ''}`}>
-                <table className="w-full text-xs">
+              <div className={`overflow-x-auto max-h-[320px] overflow-y-auto ${lines.length > 0 ? 'min-h-[120px]' : ''}`}>
+                <table className="w-full text-[11px]">
                   <thead className="sticky top-0 z-10 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
                     <tr>
-                      <th className="text-center py-2 px-1.5 w-9">م</th>
-                      <th className="text-center py-2 px-2 w-24">كود الصنف</th>
-                      <th className="text-right py-2 px-2.5">اسم الصنف</th>
-                      <th className="text-center py-2 px-2 w-20">الوحدة</th>
-                      <th className="text-center py-2 px-2 w-16">الكمية</th>
-                      <th className="text-left py-2 px-2 w-24">سعر الوحدة</th>
-                      <th className="text-left py-2 px-2.5 w-28">القيمة / الإجمالي</th>
-                      <th className="text-center py-2 px-1.5 w-10">حذف</th>
+                      <th className="text-center py-1.5 px-1.5 w-8">م</th>
+                      <th className="text-center py-1.5 px-2 w-20">الكود</th>
+                      <th className="text-right py-1.5 px-2">اسم الصنف</th>
+                      <th className="text-center py-1.5 px-1.5 w-20">الوحدة</th>
+                      <th className="text-center py-1.5 px-1.5 w-14">الكمية</th>
+                      <th className="text-left py-1.5 px-2 w-20">السعر</th>
+                      <th className="text-left py-1.5 px-2 w-24">الإجمالي</th>
+                      <th className="text-center py-1.5 px-1 w-9">حذف</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1492,16 +1695,21 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                         return (
                           <tr
                             key={ln.id}
-                            onClick={() => setSelectedLineId(ln.id)}
-                            className={`cursor-pointer ${isSelected ? 'bg-emerald-50 dark:bg-emerald-950/30' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'}`}
+                            onClick={() => {
+                              setSelectedLineId(ln.id);
+                              setLineOptionsTarget(ln);
+                              setLineEditQty(String(ln.quantity));
+                              setLineEditPrice(String(ln.unitPrice));
+                            }}
+                            className={`cursor-pointer transition-colors ${isSelected ? 'bg-[#fff3b0] dark:bg-amber-950/50 ring-1 ring-inset ring-amber-400' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'}`}
                           >
-                            <td className="py-2 px-1.5 text-center font-mono font-bold text-slate-500">
+                            <td className="py-1.5 px-1.5 text-center font-mono font-bold text-slate-500">
                               {idx + 1}
                             </td>
-                            <td className="py-2 px-2 text-center font-mono text-[11px]">
+                            <td className="py-1.5 px-2 text-center font-mono text-[10.5px]">
                               {matchedItem?.code || '—'}
                             </td>
-                            <td className="py-2 px-2.5 font-semibold">
+                            <td className="py-1.5 px-2 font-semibold">
                               {ln.itemName}
                               {ln.isSpecial && (
                                 <span className="text-amber-700 dark:text-amber-400 font-normal mr-1.5">
@@ -1514,7 +1722,7 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                                 </span>
                               )}
                             </td>
-                            <td className="py-2 px-2 text-center">
+                            <td className="py-1.5 px-1.5 text-center">
                               <div className="font-bold">{ln.unitName || ln.unit}</div>
                               {ln.packFactor && ln.packFactor > 1 && (
                                 <div className="text-[10px] text-slate-500 font-mono">
@@ -1522,16 +1730,16 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                                 </div>
                               )}
                             </td>
-                            <td className="py-2 px-2 text-center font-mono font-bold tabular-nums">
+                            <td className="py-1.5 px-1.5 text-center font-mono font-bold tabular-nums">
                               {ln.quantity}
                             </td>
-                            <td className="py-2 px-2 text-left font-mono tabular-nums">
+                            <td className="py-1.5 px-2 text-left font-mono tabular-nums">
                               {formatMoney(ln.unitPrice, symbol)}
                             </td>
-                            <td className="py-2 px-2.5 text-left font-mono font-bold tabular-nums">
+                            <td className="py-1.5 px-2 text-left font-mono font-bold tabular-nums">
                               {formatMoney(ln.lineTotal, symbol)}
                             </td>
-                            <td className="py-2 px-1.5 text-center">
+                            <td className="py-1.5 px-1 text-center">
                               <button
                                 type="button"
                                 aria-label={`حذف ${ln.itemName}`}
@@ -1552,14 +1760,14 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   {lines.length > 0 && (
                     <tfoot className="bg-slate-100 dark:bg-slate-800 font-bold text-slate-900 dark:text-slate-100 border-t border-slate-200 dark:border-slate-700">
                       <tr>
-                        <td colSpan={4} className="py-2 px-2.5 text-right text-[11px]">
+                        <td colSpan={4} className="py-1.5 px-2 text-right text-[10.5px]">
                           مجموع الجدول ({lines.length} صنف)
                         </td>
-                        <td className="py-2 px-2 text-center font-mono tabular-nums">
+                        <td className="py-1.5 px-1.5 text-center font-mono tabular-nums">
                           {totalQtySum}
                         </td>
-                        <td className="py-2 px-2" />
-                        <td className="py-2 px-2.5 text-left font-mono tabular-nums">
+                        <td className="py-1.5 px-2" />
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums">
                           {formatMoney(totals.subtotal, symbol)}
                         </td>
                         <td />
@@ -1569,8 +1777,8 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                 </table>
               </div>
               {lines.length === 0 && (
-                <div className="px-4 py-8 text-center text-xs text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-800">
-                  لا توجد أصناف مضافة في جدول الفاتورة — اختر الصنف والوحدة من الأعلى ثم اضغط &ldquo;أضف&rdquo;
+                <div className="px-3 py-5 text-center text-[11px] text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-slate-800">
+                  لا توجد أصناف مضافة — اختر الصنف والوحدة ثم اضغط &ldquo;إضافة&rdquo;
                 </div>
               )}
             </div>
@@ -1578,13 +1786,13 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
             {/* CARD 4: ملخص الفاتورة */}
             <div
               data-testid="invoice-financial-summary"
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 shadow-sm space-y-2.5 text-xs"
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-2.5 shadow-xs space-y-2 text-xs"
             >
-              <div className="text-xs font-display font-extrabold text-slate-900 dark:text-slate-100">
+              <div className="text-[11px] font-display font-extrabold text-slate-800 dark:text-slate-100">
                 ملخص الفاتورة
               </div>
 
-              <div className="grid grid-cols-2 md:grid-cols-12 gap-2.5 items-center">
+              <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-center">
                 <div className="col-span-1 md:col-span-3 flex items-center gap-1.5">
                   <label
                     htmlFor="invoice-payment-mode"
@@ -1625,13 +1833,15 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                     الخصم:
                   </label>
                   <input
+                    ref={discountInputRef}
                     id="invoice-discount"
                     type="number"
                     min="0"
                     step="any"
+                    placeholder="الخصم"
                     value={discountInput}
                     onChange={(e) => setDiscountInput(e.target.value)}
-                    className="h-8 px-2 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-left font-mono font-bold text-xs"
+                    className="h-8 px-2 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-left font-mono font-bold text-xs placeholder:text-slate-400 placeholder:font-normal"
                   />
                 </div>
 
@@ -1796,14 +2006,22 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   )}
                 </div>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                <div className="flex items-center gap-1.5 w-full sm:w-auto justify-end">
                   <button
                     type="button"
-                    onClick={handleSaveInvoice}
-                    className="flex-1 sm:flex-none h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold inline-flex items-center justify-center gap-1.5 text-xs shadow-sm cursor-pointer"
+                    onClick={() => handleSaveInvoice(false)}
+                    className="erp-btn-save h-8 px-4 inline-flex items-center justify-center gap-1 text-xs cursor-pointer"
                   >
-                    <Save className="w-4 h-4" />
+                    <Save className="w-3.5 h-3.5" />
                     <span>حفظ الفاتورة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveAndPrint}
+                    className="h-8 px-3 rounded-md bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold inline-flex items-center justify-center gap-1 text-xs cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>حفظ وطباعة</span>
                   </button>
                   <button
                     type="button"
@@ -1811,29 +2029,65 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                       setSelectedLineId(null);
                       handleNewInvoice();
                     }}
-                    className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
+                    className="h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-800 dark:text-slate-100 inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>F2 جديد</span>
+                    <span>جديد</span>
                   </button>
                 </div>
+              </div>
+            </div>
+
+            {/* Pinned Mobile Totals Bar */}
+            <div
+              data-testid="invoice-pinned-bottom-totals"
+              className="lg:hidden sticky bottom-13 z-20 -mx-2 px-2.5 py-1.5 bg-[#0f3b6f] text-white border-t border-white/20 shadow-lg grid grid-cols-4 gap-1 text-center text-[10px]"
+            >
+              <div>
+                <div className="text-blue-200">الإجمالي</div>
+                <div className="font-mono font-bold num truncate">{formatMoney(totals.subtotal, symbol)}</div>
+              </div>
+              <div>
+                <div className="text-blue-200">القطع</div>
+                <div className="font-mono font-bold num">{totalQtySum}</div>
+              </div>
+              <div>
+                <div className="text-amber-200">الخصم</div>
+                <div className="font-mono font-bold num truncate">{formatMoney(Number(discountInput || 0), symbol)}</div>
+              </div>
+              <div className="bg-amber-400/20 rounded px-1">
+                <div className="text-amber-200 font-bold">الصافي</div>
+                <div className="font-mono font-extrabold num text-amber-300 truncate">{formatMoney(totals.netTotal, symbol)}</div>
               </div>
             </div>
           </>
         ) : (
           /* Datasheet View (عرض البيانات) inside the same crisp desktop window frame */
-          <div className="bg-white dark:bg-slate-900">
-            <div className="erp-form-band px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-xs font-display font-extrabold text-[#0c2645] dark:text-slate-100">
-                سجل {getInvoiceTypeLabel(invoiceType)} ({scopedInvoices.length})
-              </h2>
-              <input
-                type="search"
-                value={searchList}
-                onChange={(e) => setSearchList(e.target.value)}
-                placeholder="بحث برقم الفاتورة أو الاسم أو التاريخ..."
-                aria-label="بحث في الفواتير"
-                className="erp-input h-7 px-2.5 text-xs w-full sm:w-64"
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden shadow-sm">
+            <div className="erp-form-band px-3 py-2 border-b space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-display font-extrabold text-[#0c2645] dark:text-slate-100">
+                  سجل {getInvoiceTypeLabel(invoiceType)} ({scopedInvoices.length})
+                </h2>
+                <input
+                  type="search"
+                  value={searchList}
+                  onChange={(e) => setSearchList(e.target.value)}
+                  placeholder="بحث برقم الفاتورة أو الاسم أو التاريخ..."
+                  aria-label="بحث في الفواتير"
+                  className="erp-input h-7 px-2.5 text-xs w-full sm:w-64"
+                />
+              </div>
+              <SmartDateRangeBar
+                preset={datePreset}
+                fromDate={fromDate}
+                toDate={toDate}
+                todayIso={todayIso}
+                onChange={(next) => {
+                  setDatePreset(next.preset);
+                  setFromDate(next.fromDate);
+                  setToDate(next.toDate);
+                }}
               />
             </div>
             <div className="overflow-x-auto min-h-[380px]">
@@ -1863,7 +2117,35 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                     </td>
                   </tr>
                 ) : (
-                  scopedInvoices.map((inv) => (
+                  groupedScopedInvoices.map((bucket) => {
+                    const dayTotal = roundMoney(
+                      bucket.items.reduce((s, inv) => s + (inv.netTotal || 0), 0)
+                    );
+                    const dayCash = roundMoney(
+                      bucket.items
+                        .filter((inv) => inv.paymentMethod === 'cash')
+                        .reduce((s, inv) => s + (inv.netTotal || 0), 0)
+                    );
+                    const dayCredit = roundMoney(
+                      bucket.items
+                        .filter((inv) => inv.paymentMethod !== 'cash')
+                        .reduce((s, inv) => s + (inv.netTotal || 0), 0)
+                    );
+                    return (
+                      <React.Fragment key={bucket.date}>
+                        <tr className="bg-slate-100/90 dark:bg-slate-800/80 border-y border-slate-200 dark:border-slate-700 text-[10.5px]">
+                          <td colSpan={9} className="py-1.5 px-3 font-bold text-slate-700 dark:text-slate-200">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono">{bucket.date} · ({bucket.count} مستند)</span>
+                              <div className="flex flex-wrap items-center gap-3 font-mono">
+                                <span className="text-emerald-700 dark:text-emerald-400">نقدي: {formatMoney(dayCash, symbol)}</span>
+                                <span className="text-amber-700 dark:text-amber-400">آجل: {formatMoney(dayCredit, symbol)}</span>
+                                <span className="text-slate-900 dark:text-white">إجمالي اليوم: {formatMoney(dayTotal, symbol)}</span>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                        {bucket.items.map((inv) => (
                     <tr key={inv.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="py-1.5 px-3 font-mono text-slate-800 dark:text-slate-200">
                         {inv.invoiceNumber}
@@ -1959,7 +2241,10 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                         </div>
                       </td>
                     </tr>
-                  ))
+                        ))}
+                      </React.Fragment>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -2754,12 +3039,41 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50"
         >
-          <div className="bg-white text-slate-900 border border-slate-200 rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
-            <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between no-print">
+          <div
+            className={`bg-white text-slate-900 border border-slate-200 rounded-xl w-full max-h-[90vh] overflow-y-auto shadow-2xl ${
+              previewPaper === 'thermal58'
+                ? 'max-w-[260px]'
+                : previewPaper === 'thermal80'
+                  ? 'max-w-[340px]'
+                  : previewPaper === 'a5'
+                    ? 'max-w-lg'
+                    : 'max-w-2xl'
+            } ${
+              state.settings.printFontScale === 'sm'
+                ? 'text-[11px]'
+                : state.settings.printFontScale === 'lg'
+                  ? 'text-[14px]'
+                  : 'text-xs'
+            }`}
+          >
+            <div className="px-3 sm:px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 no-print">
               <span className="text-xs font-semibold text-slate-600">
                 معاينة وطباعة الفاتورة — {previewInvoice.invoiceNumber}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="مقاس الورق"
+                  value={previewPaper}
+                  onChange={(e) =>
+                    setPreviewPaper(e.target.value as 'a4' | 'a5' | 'thermal80' | 'thermal58')
+                  }
+                  className="h-7 px-1.5 rounded-md border border-slate-300 bg-slate-50 text-[11px] font-semibold cursor-pointer"
+                >
+                  <option value="a4">A4</option>
+                  <option value="a5">A5</option>
+                  <option value="thermal80">حراري 80mm</option>
+                  <option value="thermal58">حراري 58mm</option>
+                </select>
                 {previewInvoice.type === 'sale' &&
                   previewInvoice.paymentMethod === 'credit' &&
                   previewInvoice.partyId !== 'cash_customer' &&
@@ -2970,8 +3284,409 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   {state.branches.find((b) => b.id === previewInvoice.branchId)?.name || ''} · طُبع بواسطة: {currentUser?.fullName || previewInvoice.createdByName}
                 </span>
                 <span>
-                  تاريخ الطباعة: {new Date().toLocaleString('ar-SA')} · صفحة 1
+                  تاريخ الطباعة: <span dir="ltr" className="font-mono">{formatEnglishDateTime()}</span> · صفحة 1
                 </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Mobile-First Add Item Modal */}
+      {addItemModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="إضافة صنف للفاتورة"
+          data-testid="invoice-add-item-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/55 no-print"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAddItemModalOpen(false);
+          }}
+        >
+          <div className="bg-white dark:bg-slate-900 border border-[#7d9ec4] dark:border-slate-700 rounded-xl w-full max-w-md overflow-hidden shadow-2xl">
+            <div className="px-3 py-2 bg-[#0f3b6f] text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-xs font-display font-bold truncate">إضافة صنف</h3>
+                <label className="inline-flex items-center gap-1 text-[10.5px] text-blue-100 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={hideModalAfterSave}
+                    onChange={(e) => setHideModalAfterSave(e.target.checked)}
+                    className="accent-amber-400"
+                  />
+                  <span>إخفاء بعد الحفظ</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddItemModalOpen(false);
+                    setActiveNav('inventory');
+                  }}
+                  className="h-7 px-2 rounded bg-white/15 hover:bg-white/25 text-[10.5px] font-bold cursor-pointer"
+                >
+                  صنف جديد
+                </button>
+                <button
+                  type="button"
+                  aria-label="إغلاق نافذة إضافة صنف"
+                  onClick={() => setAddItemModalOpen(false)}
+                  className="p-1 rounded hover:bg-white/15 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-3 space-y-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  البحث عن الصنف أو الاسم
+                </label>
+                <AutocompleteSelect
+                  id="modal-item-select"
+                  label=""
+                  placeholder="ابحث باسم الصنف أو الكود..."
+                  options={itemOptions}
+                  value={selectedItemId}
+                  onChange={(id) => {
+                    setSelectedItemId(id);
+                    setRuleBanner(null);
+                    setFormError('');
+                  }}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-0.5">
+                    قارئ الباركود
+                  </label>
+                  <input
+                    type="text"
+                    value={barcodeInput}
+                    onChange={(e) => setBarcodeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleBarcodeSubmit(barcodeInput);
+                      }
+                    }}
+                    placeholder="امسح أو اكتب الكود"
+                    className="erp-input w-full h-8 px-2 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 dark:text-slate-300 mb-0.5">
+                    الوحدة
+                  </label>
+                  <select
+                    disabled={!selectedItem}
+                    value={selectedItem ? selectedUnitName || selectedItem.unit : ''}
+                    onChange={(e) => {
+                      if (!selectedItem) return;
+                      const nextUnit = e.target.value;
+                      setSelectedUnitName(nextUnit);
+                      const nextPrice = computeUnitPriceFromBase(
+                        selectedItem,
+                        nextUnit,
+                        isCustomerDoc ? 'sell' : 'cost'
+                      );
+                      setPriceInput(String(nextPrice));
+                    }}
+                    className="erp-input w-full h-8 px-2 text-xs font-bold disabled:opacity-50"
+                  >
+                    {!selectedItem ? (
+                      <option value="">اختر صنفاً</option>
+                    ) : (
+                      <>
+                        <option value={selectedItem.unit}>{selectedItem.unit} (أساسية)</option>
+                        {(selectedItem.extraUnits || []).map((u) => (
+                          <option key={u.id || u.unitName} value={u.unitName}>
+                            {u.unitName} (×{u.packFactor} {selectedItem.unit})
+                          </option>
+                        ))}
+                      </>
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              {/* 4-column Reference Info Strip */}
+              <div className="grid grid-cols-4 gap-1 p-2 rounded-lg bg-[#edf4fc] dark:bg-slate-800/80 border border-[#cfe0f4] dark:border-slate-700 text-center text-[10.5px]">
+                <div>
+                  <div className="text-[9.5px] text-slate-500">الوحدة</div>
+                  <div className="font-bold text-[#0f3b6f] dark:text-sky-300 truncate">
+                    {selectedItem ? selectedUnitName || selectedItem.unit : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] text-slate-500">الرصيد</div>
+                  <div className="font-mono font-bold num text-emerald-700 dark:text-emerald-400">
+                    {selectedItem ? selectedItemStock : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] text-slate-500">التكلفة</div>
+                  <div className="font-mono font-bold num text-slate-700 dark:text-slate-200">
+                    {selectedItem && (currentUser.role === 'admin' || currentUser.canViewCostPrice !== false)
+                      ? formatMoney(selectedItem.costPrice, '')
+                      : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] text-slate-500">سعر البيع</div>
+                  <div className="font-mono font-bold num text-[#1b59a3] dark:text-sky-300">
+                    {selectedItem
+                      ? formatMoney(
+                          computeUnitPriceFromBase(
+                            selectedItem,
+                            selectedUnitName || selectedItem.unit,
+                            'sell'
+                          ),
+                          ''
+                        )
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-700 dark:text-slate-300 mb-0.5">
+                    الكمية
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    value={qtyInput}
+                    onChange={(e) => setQtyInput(e.target.value)}
+                    placeholder="أدخل الكمية"
+                    className="erp-input w-full h-9 px-2 text-center font-mono font-bold text-xs placeholder:text-slate-400 placeholder:font-normal"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-700 dark:text-slate-300 mb-0.5">
+                    بونص (مجاني)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={bonusInput}
+                    onChange={(e) => setBonusInput(e.target.value)}
+                    placeholder="اختياري"
+                    className="erp-input w-full h-9 px-2 text-center font-mono font-bold text-xs placeholder:text-slate-400 placeholder:font-normal"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-700 dark:text-slate-300 mb-0.5">
+                    السعر
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={priceInput}
+                    onChange={(e) => setPriceInput(e.target.value)}
+                    placeholder="السعر"
+                    className="erp-input w-full h-9 px-2 text-center font-mono font-bold text-xs placeholder:text-slate-400 placeholder:font-normal"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#fff8c5] dark:bg-amber-950/40 border border-amber-300">
+                <span className="text-[11px] font-bold text-slate-800 dark:text-amber-100">
+                  الإجمالي الفوري:
+                </span>
+                <span className="text-sm font-mono font-extrabold num text-slate-900 dark:text-amber-200">
+                  {formatMoney(liveLinePreviewTotal, symbol)}
+                </span>
+              </div>
+
+              {formError && (
+                <div className="p-2 rounded bg-red-50 border border-red-300 text-red-800 text-[11px] font-bold">
+                  {formError}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="modal-save-item-line-btn"
+                  onClick={handleAddLine}
+                  className="flex-1 h-9 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>حفظ وإضافة للفاتورة</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddItemModalOpen(false)}
+                  className="h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  إغلاق
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Favorites / Quick Items Picker Modal */}
+      {favoritesModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="الأصناف المفضلة والسريعة"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/55 no-print"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setFavoritesModalOpen(false);
+          }}
+        >
+          <div className="bg-white dark:bg-slate-900 border border-[#7d9ec4] dark:border-slate-700 rounded-xl w-full max-w-md max-h-[78vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-3 py-2 bg-[#0f3b6f] text-white flex items-center justify-between">
+              <span className="text-xs font-display font-bold inline-flex items-center gap-1.5">
+                <Star className="w-3.5 h-3.5 text-amber-300" />
+                <span>الأصناف المفضلة / المتوفرة</span>
+              </span>
+              <button
+                type="button"
+                aria-label="إغلاق المفضلة"
+                onClick={() => setFavoritesModalOpen(false)}
+                className="p-1 rounded hover:bg-white/15 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-2 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+              {branchItems.filter((it) => !it.isArchived).slice(0, 30).map((it) => {
+                const avail = getItemWarehouseStock(it, warehouseId);
+                return (
+                  <button
+                    key={it.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedItemId(it.id);
+                      setSelectedUnitName(it.unit);
+                      setPriceInput(String(isCustomerDoc ? it.sellPrice : it.costPrice));
+                      setFavoritesModalOpen(false);
+                      setAddItemModalOpen(true);
+                    }}
+                    className="w-full py-2 px-2 flex items-center justify-between gap-2 text-right hover:bg-sky-50/70 dark:hover:bg-slate-800/70 rounded cursor-pointer text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 dark:text-slate-100 truncate">{it.name}</div>
+                      <div className="text-[10.5px] text-slate-500 font-mono">
+                        {it.code} · {it.unit} · المتاح: {avail}
+                      </div>
+                    </div>
+                    <span className="font-mono font-bold text-[#1b59a3] dark:text-sky-300 shrink-0">
+                      {formatMoney(isCustomerDoc ? it.sellPrice : it.costPrice, symbol)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Line Tap Action Popup (Edit Qty/Price / Delete / Cancel) */}
+      {lineOptionsTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="خيارات البند"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/50 no-print"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLineOptionsTarget(null);
+          }}
+        >
+          <div className="bg-white dark:bg-slate-900 border border-[#7d9ec4] dark:border-slate-700 rounded-xl w-full max-w-xs overflow-hidden shadow-2xl text-xs">
+            <div className="px-3 py-2 bg-[#0f3b6f] text-white flex items-center justify-between">
+              <span className="font-bold truncate">خيارات البند: {lineOptionsTarget.itemName}</span>
+              <button
+                type="button"
+                aria-label="إغلاق"
+                onClick={() => setLineOptionsTarget(null)}
+                className="p-1 rounded hover:bg-white/15 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="p-3 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 mb-0.5">الكمية</label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    value={lineEditQty}
+                    onChange={(e) => setLineEditQty(e.target.value)}
+                    className="erp-input w-full h-8 px-2 text-center font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-slate-600 mb-0.5">السعر</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={lineEditPrice}
+                    onChange={(e) => setLineEditPrice(e.target.value)}
+                    className="erp-input w-full h-8 px-2 text-center font-mono font-bold"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextQty = Number(lineEditQty);
+                    const nextPrice = Number(lineEditPrice);
+                    if (!nextQty || nextQty <= 0 || Number.isNaN(nextPrice) || nextPrice < 0) return;
+                    setLines((prev) =>
+                      prev.map((l) =>
+                        l.id === lineOptionsTarget.id
+                          ? {
+                              ...l,
+                              quantity: nextQty,
+                              quantityInBaseUnit: roundMoney(nextQty * (l.packFactor || 1)),
+                              unitPrice: nextPrice,
+                              lineTotal: roundMoney(nextQty * nextPrice),
+                            }
+                          : l
+                      )
+                    );
+                    setLineOptionsTarget(null);
+                  }}
+                  className="flex-1 h-8 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                >
+                  تعديل
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLines((prev) => prev.filter((l) => l.id !== lineOptionsTarget.id));
+                    if (selectedLineId === lineOptionsTarget.id) setSelectedLineId(null);
+                    setLineOptionsTarget(null);
+                  }}
+                  className="h-8 px-3 rounded-md bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                >
+                  حذف
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLineOptionsTarget(null)}
+                  className="h-8 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
               </div>
             </div>
           </div>

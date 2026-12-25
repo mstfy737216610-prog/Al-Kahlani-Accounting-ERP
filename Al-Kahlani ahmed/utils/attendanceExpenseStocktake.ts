@@ -609,21 +609,24 @@ export function computeMonthlyAttendanceSummary(params: {
       ? roundMoney(Math.max(0, legacyDailyExpenseWithdrawn - earnedDailyAllowance))
       : 0;
   const excessDailyExpenseDeduction = roundMoney(legacyExcess + salaryChargedOverdraw);
-  const withdrawnThisMonth = roundMoney(legacyDailyExpenseWithdrawn + salaryAndAdvanceWithdrawn);
+  // Daily expense (`خرج`) is completely separate from salary:
+  // - Unused daily expense allowance is NEVER added to salary (even if 0 withdrawn).
+  // - Within-cap daily expense withdrawals do NOT alter salary.
+  // - ONLY the excess above the allowed daily cap (rejected/pending overdraw or legacy excess) is charged to salary.
+  const withdrawnThisMonth = salaryAndAdvanceWithdrawn;
   const netPayableBalance = roundMoney(
     (employee.baseSalary || 0) +
-      (employee.allowances || 0) +
-      earnedDailyAllowance -
+      (employee.allowances || 0) -
       (employee.deductions || 0) -
       absenceDeductionAmount -
       halfDayDeductionAmount -
       delayPenaltyAmount -
-      salaryChargedOverdraw -
+      excessDailyExpenseDeduction -
       withdrawnThisMonth
   );
   const exceedsPayableCap =
-    withdrawnThisMonth + salaryChargedOverdraw >
-    roundMoney((employee.baseSalary || 0) + (employee.allowances || 0) + earnedDailyAllowance);
+    withdrawnThisMonth + excessDailyExpenseDeduction >
+    roundMoney((employee.baseSalary || 0) + (employee.allowances || 0));
 
   return {
     employeeId: employee.id,

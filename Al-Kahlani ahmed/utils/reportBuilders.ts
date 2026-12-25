@@ -31,30 +31,32 @@ export interface ReportMetaDef {
 
 export const UNIFIED_REPORT_CATALOG: ReportMetaDef[] = [
   // 1. مبيعات ومشتريات
-  { id: 'daily_sales', label: 'تقرير المبيعات والمشتريات التفصيلي', category: 'sales_purchases', keywords: 'فواتير مبيعات مشتريات نقد آجل' },
+  { id: 'daily_movement', label: 'كشف الحركة اليومية النقدية والذمم (شامل وتفاعلي)', category: 'financial_profits', keywords: 'حركة يومية صندوق افتتاحي ختامي مقبوضات مدفوعات آجل ذمم' },
+  { id: 'daily_sales', label: 'كشف المبيعات اليومي التفصيلي والمشتريات', category: 'sales_purchases', keywords: 'فواتير مبيعات مشتريات نقد آجل' },
   { id: 'top_items_customers', label: 'الأصناف والعملاء الأكثر حركة وإيراداً', category: 'sales_purchases', keywords: 'اكثر مبيعا اصناف عملاء' },
   // 2. عملاء وديون
-  { id: 'customer_statement', label: 'كشف حساب عميل (تفصيلي / إجمالي)', category: 'customers_debts', keywords: 'كشف حساب مديونية عميل فواتير اصناف' },
-  { id: 'group_balances_summary', label: 'كشف إجماليات المجموعات منفصلة (عملاء / أصناف / موردون)', category: 'customers_debts', keywords: 'مجموعات اجمالي مبالغ كل مجموعة منفصلة عملاء اصناف موردين' },
-  { id: 'customer_aging', label: 'أعمار الديون وتقييم التحصيل', category: 'customers_debts', keywords: 'اعمار ديون متاخرين تحصيل' },
-  { id: 'overdue_customers_range', label: 'تقرير العملاء المتأخرين حسب الفترة', category: 'customers_debts', keywords: 'متاخرين مدة ايام ديون' },
-  { id: 'region_customers', label: 'عملاء منطقة محددة والموقوفين', category: 'customers_debts', keywords: 'منطقة موقوفين خرائط' },
+  { id: 'customer_statement', label: 'كشف حساب عميل تفصيلي / تجميعي', category: 'customers_debts', keywords: 'كشف حساب مديونية عميل فواتير اصناف' },
+  { id: 'supplier_statement', label: 'كشف حساب مورد تفصيلي / تجميعي', category: 'sales_purchases', keywords: 'كشف حساب مورد مشتريات مدفوعات مرتجع' },
+  { id: 'group_balances_summary', label: 'كشف أرصدة العملاء والذمم المدينة (حسب المجموعات)', category: 'customers_debts', keywords: 'مجموعات اجمالي مبالغ كل مجموعة منفصلة عملاء اصناف موردين' },
+  { id: 'customer_aging', label: 'كشف أعمار الديون وتقييم التحصيل', category: 'customers_debts', keywords: 'اعمار ديون متاخرين تحصيل' },
+  { id: 'overdue_customers_range', label: 'كشف العملاء المتأخرين حسب الفترة', category: 'customers_debts', keywords: 'متاخرين مدة ايام ديون' },
+  { id: 'region_customers', label: 'كشف عملاء المناطق والموقوفين', category: 'customers_debts', keywords: 'منطقة موقوفين خرائط' },
   // 3. مخزون وأصناف
-  { id: 'inventory_valuation', label: 'جرد وتقييم المخزون والتكلفة', category: 'inventory_items', keywords: 'مخزون جرد قيمة بضاعة' },
-  { id: 'single_item_trace', label: 'تتبع حركة صنف واحد بين فترتين', category: 'inventory_items', keywords: 'تتبع صنف حركة وارد صادر' },
-  { id: 'expiry_alert', label: 'تنبيهات الصلاحية ونفاد المخزون', category: 'inventory_items', keywords: 'انتهاء صلاحية قريب نفاد' },
-  { id: 'stocktake_variance', label: 'تقرير فروقات الجرد الفعلي والمطابقة', category: 'inventory_items', keywords: 'جرد فعلي عجز زيادة مطابقة' },
+  { id: 'inventory_valuation', label: 'كشف أرصدة وجرد المخزون والتكلفة', category: 'inventory_items', keywords: 'مخزون جرد قيمة بضاعة' },
+  { id: 'single_item_trace', label: 'كشف حركة المخزن التفصيلي (تتبع صنف)', category: 'inventory_items', keywords: 'تتبع صنف حركة وارد صادر' },
+  { id: 'expiry_alert', label: 'كشف الأصناف الناقصة وحد إعادة الطلب والصلاحية', category: 'inventory_items', keywords: 'انتهاء صلاحية قريب نفاد نواقص' },
+  { id: 'stocktake_variance', label: 'كشف فروقات الجرد الفعلي والمطابقة', category: 'inventory_items', keywords: 'جرد فعلي عجز زيادة مطابقة' },
   // 4. مالية وأرباح
   { id: 'invoices_vouchers_overview', label: 'ملخص الفواتير والسندات والتدفقات النقدية', category: 'financial_profits', keywords: 'فواتير سندات قبض صرف تدفق نقدي' },
-  { id: 'income_statement', label: 'قائمة الدخل والأرباح والخسائر الموحّدة', category: 'financial_profits', keywords: 'ارباح خسائر دخل صافي ربح' },
-  { id: 'cashbox_statement', label: 'حركة الصناديق والبنوك والإقفالات', category: 'financial_profits', keywords: 'صندوق نقدية عجز جرد' },
+  { id: 'income_statement', label: 'كشف الأرباح والخسائر التشغيلية (قائمة الدخل)', category: 'financial_profits', keywords: 'ارباح خسائر دخل صافي ربح' },
+  { id: 'cashbox_statement', label: 'كشف حركة الصندوق واليومية النقدية والإقفالات', category: 'financial_profits', keywords: 'صندوق نقدية عجز جرد' },
   { id: 'trial_balance', label: 'ميزان المراجعة', category: 'financial_profits', keywords: 'ميزان مراجعة مدين دائن حسابات' },
   { id: 'balance_sheet', label: 'الميزانية العمومية', category: 'financial_profits', keywords: 'ميزانية اصول خصوم حقوق ملكية' },
   { id: 'payroll_attendance', label: 'كشف الحضور والانصراف والرواتب', category: 'financial_profits', keywords: 'رواتب موظفين حضور غياب تاخير' },
   { id: 'worker_expenses_attendance', label: 'كشف خرجيات عمال والدوام', category: 'financial_profits', keywords: 'خرجيات عمال خرج يومي دوام نصف يوم تاخير غياب زيادة سقف موافقة ادمن' },
   // 5. فروع ورقابة
   { id: 'branch_collection_performance', label: 'تقرير ترتيب تحصيل وأداء الفروع', category: 'branches_audit', keywords: 'ترتيب فروع تحصيل اداء مقارنة' },
-  { id: 'transfers', label: 'التحويلات المخزنية والنقدية بين الفروع', category: 'branches_audit', keywords: 'تحويلات نواقص فروع' },
+  { id: 'transfers', label: 'كشف التحويلات المخزنية والنقدية بين الفروع', category: 'branches_audit', keywords: 'تحويلات نواقص فروع' },
   { id: 'branch_comparison', label: 'مقارنة أداء الفروع التفصيلية', category: 'branches_audit', keywords: 'فروع مبيعات ارباح مصروفات' },
   { id: 'audit_log_report', label: 'تقرير سجل الرقابة والتعديلات الحرجة', category: 'branches_audit', keywords: 'رقابة تدقيق حذف تعديل بصمة' },
 ];
@@ -706,4 +708,185 @@ export function buildSupplierGroupTotalsReport(params: {
 
   return { rows, grandTotals };
 }
+
+/**
+ * يبني كشف حساب مورد تفصيلي/تجميعي مع عزل الفروع والرصيد المرحّل ما قبل الفترة.
+ * الرصيد الموجب = مستحق للمورد (دائن للمورد).
+ */
+export function buildScopedSupplierStatement(params: {
+  supplier: Supplier;
+  invoices: Invoice[];
+  vouchers: Voucher[];
+  branches: Branch[];
+  scopeBranchId: string | 'all';
+  symbol: string;
+  fromDate?: string;
+  toDate?: string;
+  detailed?: boolean;
+  includeCashInvoices?: boolean;
+}): {
+  openingBalance: number;
+  totalCredit: number; // مشتريات آجل تزيد المستحق للمورد
+  totalDebit: number; // مرتجعات وسدادات تقلل المستحق للمورد
+  closingBalance: number;
+  rows: CustomerStatementLineItem[];
+} {
+  const {
+    supplier,
+    invoices,
+    vouchers,
+    branches,
+    scopeBranchId,
+    symbol,
+    fromDate,
+    toDate,
+    detailed = true,
+    includeCashInvoices = false,
+  } = params;
+
+  const isGlobalScope = scopeBranchId === 'all';
+  const branchName = (bid: string) => branches.find((b) => b.id === bid)?.name || 'فرع';
+
+  interface RawRow {
+    id: string;
+    date: string;
+    createdAt: string;
+    docNumber: string;
+    docKind: CustomerStatementLineItem['docKind'];
+    branchId: string;
+    debit: number;
+    credit: number;
+    notes: string;
+  }
+
+  const rawRows: RawRow[] = [];
+
+  for (const inv of invoices) {
+    if (inv.partyId !== supplier.id) continue;
+    if (!isGlobalScope && inv.branchId !== scopeBranchId) continue;
+    if (inv.type !== 'purchase' && inv.type !== 'purchase_return') continue;
+    if (!isPostedInvoiceDoc(inv)) continue;
+    const isPurchase = inv.type === 'purchase';
+    const amt = roundMoney(inv.netTotal);
+
+    if (inv.paymentMethod === 'cash') {
+      if (!includeCashInvoices) continue;
+      rawRows.push({
+        id: `sup-cash-${inv.id}`,
+        date: inv.date,
+        createdAt: inv.createdAt || inv.date,
+        docNumber: inv.invoiceNumber,
+        docKind: 'cash_invoice',
+        branchId: inv.branchId,
+        debit: amt,
+        credit: amt,
+        notes: `${detailed ? buildDetailedInvoiceStatementNote(inv, symbol) : `${isPurchase ? 'شراء نقدي' : 'مرتجع شراء نقدي'} رقم ${inv.invoiceNumber}`} [نقدي — لا يؤثر على الرصيد الآجل]`,
+      });
+      continue;
+    }
+
+    rawRows.push({
+      id: `sup-inv-${inv.id}`,
+      date: inv.date,
+      createdAt: inv.createdAt || inv.date,
+      docNumber: inv.invoiceNumber,
+      docKind: isPurchase ? 'invoice' : 'return',
+      branchId: inv.branchId,
+      debit: isPurchase ? 0 : amt,
+      credit: isPurchase ? amt : 0,
+      notes: detailed
+        ? buildDetailedInvoiceStatementNote(inv, symbol)
+        : `${isPurchase ? 'فاتورة مشتريات' : 'مرتجع مشتريات'} رقم ${inv.invoiceNumber}`,
+    });
+  }
+
+  for (const v of vouchers) {
+    if (v.partyId !== supplier.id) continue;
+    if (v.type !== 'payment_supplier') continue;
+    if (!isGlobalScope && v.branchId !== scopeBranchId) continue;
+    if (!isPostedVoucherDoc(v)) continue;
+    const isOut = v.direction === 'out';
+    const amt = roundMoney(v.amount);
+    rawRows.push({
+      id: `sup-vch-${v.id}`,
+      date: v.date,
+      createdAt: v.createdAt || v.date,
+      docNumber: v.voucherNumber,
+      docKind: 'voucher',
+      branchId: v.branchId,
+      debit: isOut ? amt : 0,
+      credit: isOut ? 0 : amt,
+      notes: v.notes?.trim()
+        ? `${isOut ? 'سند صرف للمورد' : 'سند قبض من المورد'} رقم ${v.voucherNumber} — ${v.notes.trim()}`
+        : `${isOut ? 'سند صرف للمورد' : 'سند قبض من المورد'} رقم ${v.voucherNumber}`,
+    });
+  }
+
+  rawRows.sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      a.createdAt.localeCompare(b.createdAt) ||
+      a.docNumber.localeCompare(b.docNumber)
+  );
+
+  const includeOpening = isGlobalScope || supplier.branchId === scopeBranchId;
+  let openingBalance = includeOpening ? roundMoney(supplier.openingBalance || 0) : 0;
+
+  if (fromDate) {
+    for (const r of rawRows) {
+      if (r.date < fromDate) {
+        openingBalance = roundMoney(openingBalance + r.credit - r.debit);
+      }
+    }
+  }
+
+  let running = openingBalance;
+  let totalDebit = 0;
+  let totalCredit = 0;
+  const rows: CustomerStatementLineItem[] = [];
+
+  if (openingBalance !== 0 || rawRows.length === 0) {
+    rows.push({
+      id: `sup-opening-${supplier.id}`,
+      date: fromDate || supplier.createdAt?.slice(0, 10) || '',
+      docNumber: '—',
+      docKind: 'opening',
+      branchId: supplier.branchId,
+      branchName: branchName(supplier.branchId),
+      debit: openingBalance < 0 ? Math.abs(openingBalance) : 0,
+      credit: openingBalance > 0 ? openingBalance : 0,
+      balanceAfter: openingBalance,
+      notes: fromDate ? 'رصيد مرحّل / افتتاحي ما قبل الفترة' : 'الرصيد الافتتاحي للمورد',
+    });
+  }
+
+  for (const r of rawRows) {
+    if (fromDate && r.date < fromDate) continue;
+    if (toDate && r.date > toDate) continue;
+    running = roundMoney(running + r.credit - r.debit);
+    totalDebit = roundMoney(totalDebit + r.debit);
+    totalCredit = roundMoney(totalCredit + r.credit);
+    rows.push({
+      id: r.id,
+      date: r.date,
+      docNumber: r.docNumber,
+      docKind: r.docKind,
+      branchId: r.branchId,
+      branchName: branchName(r.branchId),
+      debit: r.debit,
+      credit: r.credit,
+      balanceAfter: running,
+      notes: r.notes,
+    });
+  }
+
+  return {
+    openingBalance,
+    totalDebit,
+    totalCredit,
+    closingBalance: running,
+    rows,
+  };
+}
+
 

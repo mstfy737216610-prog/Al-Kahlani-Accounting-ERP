@@ -8,6 +8,7 @@ import {
 } from '../utils/attendanceExpenseStocktake';
 import { hasBranchPermission } from '../utils/rbacNumbering';
 import { AttendancePanel } from './AttendancePanel';
+import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 
 type OpsTab = 'attendance' | 'payroll' | 'reports';
 
@@ -16,9 +17,11 @@ export function OperationsHubView() {
     state,
     currentUser,
     activeBranchId,
+    setActiveBranchId,
     workingBranchId,
     todayIso,
     setActiveNav,
+    jumpToRecord,
     saveEmployee,
     deleteEmployee,
     postMonthlyPayroll,
@@ -54,9 +57,17 @@ export function OperationsHubView() {
     return branchBoxes.find((cb) => cb.isPrimary) ?? branchBoxes[0];
   }, [state.cashboxes, workingBranchId]);
 
-  if (!currentUser) return null;
+  const canManageHr = currentUser
+    ? hasBranchPermission(currentUser, workingBranchId, 'canManageAttendance')
+    : false;
 
-  const canManageHr = hasBranchPermission(currentUser, workingBranchId, 'canManageAttendance');
+  const scopedQuotesCount = useMemo(
+    () =>
+      currentUser
+        ? scopeByBranch(state.quotes, activeBranchId, currentUser.role, currentUser.branchId).length
+        : 0,
+    [state.quotes, activeBranchId, currentUser]
+  );
 
   const attendanceSummaryList = useMemo(() => {
     const penaltyRate = state.settings.hourlyDelayPenalty ?? 500;
@@ -95,8 +106,26 @@ export function OperationsHubView() {
       return s + net;
     }, 0);
 
+  if (!currentUser) return null;
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
+      <AdminBranchScopeBar
+        isAdmin={currentUser.role === 'admin'}
+        branches={state.branches}
+        value={currentUser.role === 'admin' ? activeBranchId : currentUser.branchId}
+        onChange={(bid) => setActiveBranchId(bid)}
+        sectionLabel="الموظفون والدوام والرواتب"
+        onOpenReports={() =>
+          jumpToRecord({
+            nav: 'reports',
+            tab: 'worker_expenses_attendance',
+            branchId: currentUser.role === 'admin' ? activeBranchId : currentUser.branchId,
+          })
+        }
+        reportsLabel="كشف العمال والرواتب"
+        className="no-print"
+      />
       {/* Sub-navigation strictly for Employees, Attendance, Holidays & Payroll */}
       <div className="flex flex-wrap items-center justify-between gap-2 no-print">
         <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg overflow-x-auto w-fit max-w-full">
@@ -126,7 +155,7 @@ export function OperationsHubView() {
           className="erp-btn h-8 px-3 inline-flex items-center gap-1.5 text-xs font-bold cursor-pointer whitespace-nowrap"
         >
           <FileText className="w-3.5 h-3.5 text-cyan-700 dark:text-cyan-400" />
-          <span>شاشة عروض الأسعار المستقلة ({state.quotes.length})</span>
+          <span>شاشة عروض الأسعار المستقلة ({scopedQuotesCount})</span>
         </button>
       </div>
 
@@ -302,12 +331,12 @@ export function OperationsHubView() {
                   <tr>
                     <th className="text-right py-2.5 px-3 font-medium">الموظف · الوظيفة</th>
                     <th className="text-left py-2.5 px-3 font-medium">الأساسي + البدلات</th>
-                    <th className="text-left py-2.5 px-3 font-medium">مصروف الحضور</th>
+                    <th className="text-left py-2.5 px-3 font-medium">سقف الخرج (منفصل)</th>
                     <th className="text-left py-2.5 px-3 font-medium">خصومات الدوام والتجاوز</th>
-                    <th className="text-left py-2.5 px-3 font-medium">المسحوب</th>
+                    <th className="text-left py-2.5 px-3 font-medium">السلف المسحوبة</th>
                     <th className="text-left py-2.5 px-3 font-medium">صافي المستحق</th>
                     <th className="text-right py-2.5 px-3 font-medium">آخر صرف</th>
-                    <th className="text-center py-2.5 px-3 font-medium">حذف</th>
+                    <th className="text-center py-2.5 px-3 font-medium">إجراءات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -355,11 +384,11 @@ export function OperationsHubView() {
                         <td className="py-3 px-3 text-left num">
                           {sum && sum.dailyExpenseAllowance > 0 ? (
                             <div>
-                              <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                +{formatMoney(sum.earnedDailyAllowance, symbol)}
+                              <div className="font-semibold text-slate-600 dark:text-slate-300">
+                                {formatMoney(sum.earnedDailyAllowance, symbol)}
                               </div>
                               <div className="text-[10px] text-slate-400">
-                                {sum.presentDays} يوم{sum.halfDays > 0 ? ` + ${sum.halfDays} نصف` : ''} × {formatMoney(sum.dailyExpenseAllowance, symbol)}
+                                منفصل عن الراتب ({sum.presentDays} يوم{sum.halfDays > 0 ? ` + ${sum.halfDays} نصف` : ''})
                               </div>
                             </div>
                           ) : (
@@ -401,13 +430,32 @@ export function OperationsHubView() {
                           )}
                         </td>
                         <td className="py-3 px-3 text-center">
-                          <button
-                            type="button"
-                            onClick={() => deleteEmployee(e.id)}
-                            className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              title="كشف الموظف والدوام والخرجيات"
+                              aria-label={`كشف ${e.fullName}`}
+                              onClick={() =>
+                                jumpToRecord({
+                                  nav: 'reports',
+                                  tab: 'worker_expenses_attendance',
+                                  branchId: e.branchId,
+                                  recordId: e.id,
+                                })
+                              }
+                              className="p-1 text-slate-500 hover:text-[#1b59a3] dark:hover:text-sky-400 cursor-pointer"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`حذف ${e.fullName}`}
+                              onClick={() => deleteEmployee(e.id)}
+                              className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -500,7 +548,7 @@ export function OperationsHubView() {
                   role="alert"
                   className="px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 text-red-900 dark:text-red-200 font-semibold"
                 >
-                  تنبيه للمدير: يوجد موظف أو أكثر تجاوزت مسحوباته المالية إجمالي الراتب والمصروف اليومي المستحق لأيام حضوره لهذا الشهر.
+                  تنبيه للمدير: يوجد موظف أو أكثر تجاوزت سلفه وزيادات الخرج غير المعتمدة إجمالي الراتب الأساسي والبدلات الثابتة لهذا الشهر.
                 </div>
               )}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">

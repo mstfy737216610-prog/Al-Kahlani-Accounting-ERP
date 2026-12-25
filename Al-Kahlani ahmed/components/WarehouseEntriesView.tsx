@@ -12,6 +12,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import type { WarehouseEntry, WarehouseEntryKind } from '../types/accounting';
 import { formatMoney, roundMoney } from '../utils/rules';
+import { filterWarehousesForUser } from '../utils/rbacNumbering';
 import { AutocompleteSelect } from './ui/AutocompleteSelect';
 
 type ActiveTab = 'inbound' | 'dispatch' | 'ledger';
@@ -57,14 +58,15 @@ export function WarehouseEntriesView() {
   const symbol = state.settings.currencySymbol;
   const primaryBranch = state.branches.find((b) => b.id === workingBranchId) ?? state.branches[0];
   const branchWarehouses = useMemo(
-    () => state.warehouses.filter((w) => w.branchId === workingBranchId),
-    [state.warehouses, workingBranchId]
+    () =>
+      filterWarehousesForUser(
+        state.warehouses.filter((w) => w.branchId === workingBranchId),
+        currentUser
+      ),
+    [state.warehouses, workingBranchId, currentUser]
   );
   const mainWarehouse =
-    branchWarehouses.find((w) => w.isPrimary) ??
-    branchWarehouses[0] ??
-    state.warehouses.find((w) => w.isPrimary) ??
-    state.warehouses[0];
+    branchWarehouses.find((w) => w.isPrimary) ?? branchWarehouses[0];
 
   // Inbound Form State
   const [inKind, setInKind] = useState<'main_inbound' | 'opening_balance' | 'adjustment_in'>('main_inbound');

@@ -559,6 +559,9 @@ export interface OversightAlertItem {
   detail: string;
   targetNav: NavSection;
   targetTab?: string;
+  targetBranchId?: string;
+  targetWarehouseId?: string;
+  targetItemId?: string;
 }
 
 export function buildOversightAlertsCenter(params: {
@@ -637,21 +640,51 @@ export function buildOversightAlertsCenter(params: {
     });
   }
 
-  // 4. Low stock items — one row per item
+  // 4. Low stock items — strict real-shortage only (skip archived, zero reorderLevel, or items with NO warehouse record in branch)
+  const branchMap = new Map((state.branches || []).map((b) => [b.id, b.name]));
+  const whList = state.warehouses || [];
   const lowItems = (state.items || []).filter((it: InventoryItem) => {
+    if (it.isArchived) return false;
     if (!inScope(it.branchId)) return false;
-    const total = Object.values(it.stockByWarehouse || {}).reduce((s, q) => s + (Number(q) || 0), 0);
-    return it.reorderLevel > 0 && total <= it.reorderLevel;
+    if (!(Number(it.reorderLevel) > 0)) return false;
+    const branchWhIds = new Set(
+      whList
+        .filter((w) => branchId === 'all' || w.branchId === branchId)
+        .map((w) => w.id)
+    );
+    const matchingEntries = Object.entries(it.stockByWarehouse || {}).filter(([whId]) =>
+      branchWhIds.size === 0 ? true : branchWhIds.has(whId)
+    );
+    // Do NOT emit false alerts for items that have never been stocked/entered in this branch
+    if (matchingEntries.length === 0) return false;
+    const total = matchingEntries.reduce((s, [, q]) => s + (Number(q) || 0), 0);
+    // Skip zero-only rows that have zero total AND no warehouse actually populated >0? If explicitly tracked at 0 in a branch warehouse with reorderLevel > 0, keep alert.
+    return total <= it.reorderLevel;
   });
   for (const item of lowItems) {
-    const total = Object.values(item.stockByWarehouse || {}).reduce((s, q) => s + (Number(q) || 0), 0);
+    const branchWhIds = new Set(
+      whList
+        .filter((w) => branchId === 'all' || w.branchId === branchId)
+        .map((w) => w.id)
+    );
+    const matchingEntries = Object.entries(item.stockByWarehouse || {}).filter(([whId]) =>
+      branchWhIds.size === 0 ? true : branchWhIds.has(whId)
+    );
+    const total = matchingEntries.reduce((s, [, q]) => s + (Number(q) || 0), 0);
+    const firstWhId = matchingEntries[0]?.[0];
+    const whObj = firstWhId ? whList.find((w) => w.id === firstWhId) : undefined;
+    const resolvedBranchId = whObj?.branchId || item.branchId;
+    const resolvedBranchName = branchMap.get(resolvedBranchId) || 'الفرع';
     alerts.push({
-      id: `ov-low-stock-${item.id}`,
+      id: `ov-low-stock-${item.id}-${resolvedBranchId}`,
       severity: total <= 0 ? 'critical' : 'warning',
       category: 'low_stock',
-      title: total <= 0 ? `نفاد مخزون: ${item.name}` : `قريب النفاد: ${item.name}`,
-      detail: `المتوفر: ${total} ${item.unit} · حد الطلب: ${item.reorderLevel} ${item.unit}`,
-      targetNav: 'inventory',
+      title: total <= 0 ? `نفاد مخزون: ${item.name} (${resolvedBranchName})` : `قريب النفاد: ${item.name} (${resolvedBranchName})`,
+      detail: `الفرع: ${resolvedBranchName}${whObj ? ` · المخزن: ${whObj.name}` : ''} · المتوفر: ${total} ${item.unit} · حد الطلب: ${item.reorderLevel} ${item.unit}`,
+      targetNav: 'warehouses',
+      targetBranchId: resolvedBranchId,
+      targetWarehouseId: firstWhId,
+      targetItemId: item.id,
     });
   }
 

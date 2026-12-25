@@ -33,8 +33,60 @@ export interface AndroidBridgeApi {
   saveAutoBackupToFolder?: (filename: string, base64Data: string, mimeType: string) => boolean;
   vacuumDatabase?: () => string;
   compactDatabase?: () => boolean;
+  getSchemaVersion?: () => number;
+  setSecureScreen?: (enabled: boolean) => boolean;
+  performSecurityIntegrityCheck?: () => string;
+  saveSecureToken?: (key: string, value: string) => boolean;
+  readSecureToken?: (key: string) => string;
+  deleteSecureToken?: (key: string) => boolean;
   printPage?: (jobName: string) => void;
   monotonicClock?: () => number;
+}
+
+export interface AndroidSecurityIntegrityReport {
+  ok: boolean;
+  rooted: boolean;
+  debuggable?: boolean;
+  signaturePresent?: boolean;
+  signatureSha256?: string;
+  cleartextBlocked?: boolean;
+  allowBackupDisabled?: boolean;
+  flagSecureActive?: boolean;
+  schemaVersion?: number;
+  warning: string;
+}
+
+export function setNativeSecureScreen(enabled: boolean): boolean {
+  const b = getAndroidBridge();
+  if (!b?.setSecureScreen) return false;
+  try {
+    return Boolean(b.setSecureScreen(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export function checkAndroidSecurityIntegrity(): AndroidSecurityIntegrityReport | null {
+  const b = getAndroidBridge();
+  if (!b?.performSecurityIntegrityCheck) return null;
+  try {
+    const raw = b.performSecurityIntegrityCheck();
+    const parsed = JSON.parse(raw) as Partial<AndroidSecurityIntegrityReport>;
+    return {
+      ok: Boolean(parsed.ok),
+      rooted: Boolean(parsed.rooted),
+      debuggable: parsed.debuggable,
+      signaturePresent: parsed.signaturePresent,
+      signatureSha256: parsed.signatureSha256,
+      cleartextBlocked: parsed.cleartextBlocked,
+      allowBackupDisabled: parsed.allowBackupDisabled,
+      flagSecureActive: parsed.flagSecureActive,
+      schemaVersion: parsed.schemaVersion,
+      warning: typeof parsed.warning === 'string' ? parsed.warning : '',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export const SQLCIPHER_MIGRATION_DONE_KEY = 'alkahlani_sqlcipher_migrated_v1';
