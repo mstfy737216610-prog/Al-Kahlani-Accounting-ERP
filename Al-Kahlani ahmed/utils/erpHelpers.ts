@@ -615,12 +615,24 @@ export function getResolvedAlertSchedule(
   };
 }
 
-/** Normalizes Arabic text for accurate duplicate detection (hamzas, taa marbuta, extra spaces). */
+/** Cleans Arabic Presentation Forms (NFKC) and invisible bidi marks for readable stored/displayed text. */
+export function cleanDisplayArabicText(value: string): string {
+  return (value || '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Normalizes Arabic text for accurate duplicate detection and search (NFKC, hamzas, taa marbuta, tatweel, extra spaces). */
 export function normalizeArabicText(value: string): string {
   return (value || '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
     .trim()
     .toLowerCase()
-    .replace(/[أإآ]/g, 'ا')
+    .replace(/\u0640/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
     .replace(/[\u064B-\u065F\u0670]/g, '')

@@ -17,11 +17,13 @@ import {
 import { useStore } from '../context/StoreContext';
 import { DEFAULT_BRAND_LOGO } from '../assets/brandLogo';
 import { NumberingStudioPanel } from './NumberingStudioPanel';
+import { DashboardLayoutSettingsPanel } from './DashboardLayoutSettingsPanel';
 import { saveSafetySnapshot } from '../utils/databaseEngine';
 import {
   loadSavedDbKeyEscrowEnvelope,
   unwrapDbKeyWithPassphrase,
 } from '../utils/backupEncryption';
+import { hashUserPassword } from '../utils/backupSyncEngine';
 import {
   MESSAGE_BLOCK_LABELS,
   buildOwnerWhatsAppReport,
@@ -54,13 +56,24 @@ export function SettingsView() {
     runDailyFolderBackupNow,
     resetDemoData,
     activateCloudSyncGrant,
+    jumpToRecord,
     pushToast,
   } = useStore();
   const [syncGrantInput, setSyncGrantInput] = useState('');
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
-  const [tab, setTab] = useState<'invoices' | 'numbering' | 'messaging' | 'alerts_schedule' | 'items' | 'display'>(() => {
+  const [tab, setTab] = useState<
+    'invoices' | 'numbering' | 'messaging' | 'alerts_schedule' | 'items' | 'dashboard_layout' | 'display'
+  >(() => {
     if (deepLink?.nav === 'settings' && deepLink.tab) {
-      const allowed = ['invoices', 'numbering', 'messaging', 'alerts_schedule', 'items', 'display'];
+      const allowed = [
+        'invoices',
+        'numbering',
+        'messaging',
+        'alerts_schedule',
+        'items',
+        'dashboard_layout',
+        'display',
+      ];
       if (allowed.includes(deepLink.tab)) return deepLink.tab as 'invoices';
     }
     return 'invoices';
@@ -68,7 +81,15 @@ export function SettingsView() {
 
   useEffect(() => {
     if (deepLink?.nav === 'settings' && deepLink.tab) {
-      const allowed = ['invoices', 'numbering', 'messaging', 'alerts_schedule', 'items', 'display'];
+      const allowed = [
+        'invoices',
+        'numbering',
+        'messaging',
+        'alerts_schedule',
+        'items',
+        'dashboard_layout',
+        'display',
+      ];
       if (allowed.includes(deepLink.tab)) {
         setTab(deepLink.tab as typeof tab);
       }
@@ -170,6 +191,7 @@ export function SettingsView() {
           { id: 'messaging', label: 'الرسائل النصية (SMS / واتساب)' },
           { id: 'alerts_schedule', label: 'جدولة تنبيهات المالك' },
           { id: 'items', label: 'الأصناف والتحويلات' },
+          { id: 'dashboard_layout', label: 'تثبيت وترتيب الرئيسية' },
           { id: 'display', label: 'الخطوط والواجهة' },
         ].map((t) => (
           <button
@@ -288,12 +310,22 @@ export function SettingsView() {
             </div>
             <div>
               <label className="block font-medium mb-1">رمز العملة المحلية</label>
-              <input
-                type="text"
-                value={s.currencySymbol}
-                onChange={(e) => updateSettings({ currencySymbol: e.target.value })}
-                className="w-full h-9 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={s.currencySymbol}
+                  onChange={(e) => updateSettings({ currencySymbol: e.target.value })}
+                  className="flex-1 h-9 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
+                />
+                <button
+                  type="button"
+                  data-testid="settings-open-currencies-btn"
+                  onClick={() => jumpToRecord({ nav: 'definitions' })}
+                  className="h-9 px-2.5 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  تعريف العملات
+                </button>
+              </div>
             </div>
             <div>
               <label className="block font-medium mb-1">البريد الإلكتروني</label>
@@ -870,6 +902,18 @@ export function SettingsView() {
             checked={s.autoApproveTransfers}
             onChange={(v) => updateSettings({ autoApproveTransfers: v })}
           />
+          <ToggleRow
+            label="عرض أسماء جميع الأصناف في كافة الفروع (مع إخفاء كميات الفروع الأخرى)"
+            hint="يظهر الدليل الموحد للأسماء والوحدات في كل فرع دون تسريب أرصدة أو كميات مخازن الفروع الأخرى."
+            checked={s.showGlobalItemCatalogInBranches !== false}
+            onChange={(v) => updateSettings({ showGlobalItemCatalogInBranches: v })}
+          />
+          <ToggleRow
+            label="إعادة ترقيم الفواتير والسندات تلقائياً عند الحذف (للسجلات المحلية غير المتزامنة فقط)"
+            hint="يعيد ترتيب الأرقام تسلسلياً بعد الحذف مع حماية كاملة للسجلات المتزامنة سحابياً أو الواقعة في فترة محاسبية مقفلة."
+            checked={s.autoRenumberOnDelete !== false}
+            onChange={(v) => updateSettings({ autoRenumberOnDelete: v })}
+          />
           <div className="pt-3 flex items-center justify-between gap-4 text-xs">
             <div>
               <div className="font-semibold">فترة السماح الافتراضية لتنبيهات التأخر (بالأيام)</div>
@@ -1226,6 +1270,7 @@ export function SettingsView() {
             const devFp = getDeviceFingerprint();
             const syncStatus = isCloudSyncAllowedForSubscriber({
               subscriptionMode: s.subscriptionMode,
+              serverSubscriptionConfirmed: Boolean(s.serverSubscriptionConfirmedAt),
               cloudSyncGrant: s.cloudSyncGrant,
               currentDeviceFingerprint: devFp,
               todayIso,
@@ -1325,20 +1370,14 @@ export function SettingsView() {
               checked={Boolean(s.showLogoOnScreen)}
               onChange={(v) => updateSettings({ showLogoOnScreen: v })}
             />
-            <ToggleRow
-              label="الطباعة التلقائية بعد حفظ الفاتورة"
-              hint="يفتح نافذة المعاينة والطباعة تلقائياً فور حفظ أي فاتورة مبيعات أو مشتريات."
-              checked={Boolean(s.autoPrintAfterSave)}
-              onChange={(v) => updateSettings({ autoPrintAfterSave: v })}
-            />
           </div>
 
           {/* Security Lock Timeout & Print Defaults */}
-          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
             <div>
-              <label className="block font-medium mb-1.5 inline-flex items-center gap-1">
-                <Lock className="w-3.5 h-3.5 text-brand-600 dark:text-emerald-400" />
-                <span>مهلة القفل التلقائي عند الخمول / الخلفية</span>
+              <label className="flex items-center gap-1 font-medium mb-1.5 whitespace-nowrap">
+                <Lock className="w-3.5 h-3.5 text-brand-600 dark:text-emerald-400 shrink-0" />
+                <span>مهلة القفل التلقائي</span>
               </label>
               <select
                 aria-label="مهلة القفل التلقائي"
@@ -1361,15 +1400,24 @@ export function SettingsView() {
               <label className="block font-medium mb-1.5">مقاس الطباعة الافتراضي</label>
               <select
                 aria-label="مقاس الطباعة الافتراضي"
+                data-testid="default-print-paper-select"
                 value={s.defaultPrintPaper || 'a4'}
                 onChange={(e) =>
                   updateSettings({
-                    defaultPrintPaper: e.target.value as 'a4' | 'a5' | 'thermal80' | 'thermal58',
+                    defaultPrintPaper: e.target.value as
+                      | 'a4'
+                      | 'a4_half_top'
+                      | 'a4_duplicate'
+                      | 'a5'
+                      | 'thermal80'
+                      | 'thermal58',
                   })
                 }
                 className="w-full h-9 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-semibold"
               >
-                <option value="a4">A4 قياسي</option>
+                <option value="a4">A4 كامل</option>
+                <option value="a4_half_top">نصف صفحة A4 (الجزء العلوي)</option>
+                <option value="a4_duplicate">نسختان في صفحة A4 (أصل + صورة)</option>
                 <option value="a5">A5 نصفي</option>
                 <option value="thermal80">حراري 80mm</option>
                 <option value="thermal58">حراري 58mm</option>
@@ -1388,6 +1436,93 @@ export function SettingsView() {
                 <option value="sm">صغير (كثيف)</option>
                 <option value="md">متوسط (متوازن)</option>
                 <option value="lg">كبير (واضح)</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Print Header Visibility Controls */}
+          <div
+            data-testid="settings-print-header-fields"
+            className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs"
+          >
+            <div>
+              <div className="font-bold text-slate-800 dark:text-slate-100">
+                تخصيص بيانات ترويسة الطباعة (الشركة والفرع)
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                اختر الحقول التي تظهر تلقائياً في أعلى الفواتير والسندات ومحاضر الجرد المطبوعة.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  { key: 'showCompanyName', label: 'اسم الشركة (عربي)' },
+                  { key: 'showCompanyNameEn', label: 'اسم الشركة (إنجليزي)' },
+                  { key: 'showBranchName', label: 'اسم الفرع' },
+                  { key: 'showSubtitle', label: 'الوصف / النشاط' },
+                  { key: 'showPhones', label: 'أرقام الهواتف' },
+                  { key: 'showAddress', label: 'العنوان' },
+                  { key: 'showEmail', label: 'البريد الإلكتروني' },
+                  { key: 'showTaxNumber', label: 'الرقم الضريبي' },
+                  { key: 'showFooterNote', label: 'ملاحظة التذييل' },
+                ] as const
+              ).map((field) => {
+                const current = s.printHeaderFields || {};
+                const checked = current[field.key] !== false;
+                return (
+                  <label
+                    key={field.key}
+                    className="flex items-center gap-2 p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        updateSettings({
+                          printHeaderFields: {
+                            ...current,
+                            [field.key]: e.target.checked,
+                          },
+                        })
+                      }
+                      className="w-4 h-4 accent-brand-600"
+                    />
+                    <span className="font-semibold text-[11px]">{field.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Numbering Gap Reuse & Memory Mode */}
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+            <ToggleRow
+              label="إعادة استخدام أرقام الفواتير المحذوفة (ملء الفجوات)"
+              hint="تحذير محاسبي: افتراضياً معطّل لمنع إعادة استخدام رقم فاتورة طُبعت أو سُلّمت سابقاً. فعّله فقط إن كنت ترغب بإعادة التسلسل من أول رقم محذوف."
+              checked={Boolean(s.reuseDeletedDocNumbers)}
+              onChange={(v) => updateSettings({ reuseDeletedDocNumbers: v })}
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <div className="font-semibold">وضع استهلاك الذاكرة</div>
+                <div className="text-[11px] text-slate-500 mt-0.5 num">
+                  الحالي — السجل التدقيقي: {state.auditLogs.length} · الفواتير: {state.invoices.length} · السندات: {state.vouchers.length}
+                </div>
+              </div>
+              <select
+                aria-label="وضع استهلاك الذاكرة"
+                data-testid="memory-mode-select"
+                value={s.memoryMode || 'subscriber_light'}
+                onChange={(e) =>
+                  updateSettings({
+                    memoryMode: e.target.value as 'subscriber_light' | 'developer_full',
+                  })
+                }
+                className="h-9 px-3 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg font-semibold"
+              >
+                <option value="subscriber_light">خفيف لهاتف المشترك (حد 1500 سجل تدقيق)</option>
+                <option value="developer_full">كامل لجهاز المطور / الكمبيوتر (حد 5000 سجل)</option>
               </select>
             </div>
           </div>
@@ -1485,12 +1620,18 @@ export function SettingsView() {
                             setResetError('كلمة مرور قاعدة البيانات غير صحيحة.');
                             return;
                           }
-                        } else if (
-                          currentUser.password &&
-                          resetPassword.trim() !== currentUser.password
-                        ) {
-                          setResetError('كلمة المرور غير مطابقة لكلمة مرور المدير.');
-                          return;
+                        } else {
+                          const entered = resetPassword.trim();
+                          const enteredHash = hashUserPassword(entered);
+                          const matchesHash =
+                            Boolean(currentUser.passwordHash) &&
+                            enteredHash === currentUser.passwordHash;
+                          const matchesPlain =
+                            Boolean(currentUser.password) && entered === currentUser.password;
+                          if (!matchesHash && !matchesPlain) {
+                            setResetError('كلمة المرور غير مطابقة لكلمة مرور المدير أو قاعدة البيانات.');
+                            return;
+                          }
                         }
                         await saveSafetySnapshot(state, 'لقطة أمان تلقائية قبل التصفير من الإعدادات');
                         resetDemoData();
@@ -1515,6 +1656,9 @@ export function SettingsView() {
 
       {/* Smart Numbering Studio */}
       {tab === 'numbering' && <NumberingStudioPanel />}
+
+      {/* Home Screen Pinning & Ordering (Per User / Role Permissions) */}
+      {tab === 'dashboard_layout' && <DashboardLayoutSettingsPanel />}
 
     </div>
   );

@@ -56,6 +56,17 @@ export interface CashboxDailySummary {
   closingBalance: number;
 }
 
+export interface CurrencyDailyTotals {
+  currency: string;
+  openingBalance: number;
+  totalCashIn: number;
+  totalCashOut: number;
+  netCashMovement: number;
+  closingBalance: number;
+  totalCreditSales: number;
+  totalCreditPurchases: number;
+}
+
 export interface DailyMovementReport {
   fromDate: string;
   toDate: string;
@@ -64,6 +75,7 @@ export interface DailyMovementReport {
   cashInflows: DailyMovementRow[];
   cashOutflows: DailyMovementRow[];
   creditMovements: DailyMovementRow[];
+  totalsByCurrency: CurrencyDailyTotals[];
   totals: {
     openingBalance: number;
     totalCashIn: number;
@@ -437,9 +449,60 @@ export function buildDailyMovementReport(params: {
   cashOutflows.sort((a, b) => b.date.localeCompare(a.date));
   creditMovements.sort((a, b) => b.date.localeCompare(a.date));
 
-  const openingBalance = roundMoney(cashboxSummaries.reduce((s, c) => s + c.openingBalance, 0));
-  const totalCashIn = roundMoney(cashInflows.reduce((s, r) => s + r.amount, 0));
-  const totalCashOut = roundMoney(cashOutflows.reduce((s, r) => s + r.amount, 0));
+  // Strictly separate totals per currency so YER / USD / SAR are never mixed
+  const currencySet = new Set<string>();
+  cashboxSummaries.forEach((c) => currencySet.add(c.currency));
+  cashInflows.forEach((r) => currencySet.add(r.currency));
+  cashOutflows.forEach((r) => currencySet.add(r.currency));
+  creditMovements.forEach((r) => currencySet.add(r.currency));
+
+  const totalsByCurrency: CurrencyDailyTotals[] = Array.from(currencySet)
+    .sort((a, b) => (a === defaultCurrency ? -1 : b === defaultCurrency ? 1 : a.localeCompare(b)))
+    .map((currency) => {
+      const opening = roundMoney(
+        cashboxSummaries.filter((c) => c.currency === currency).reduce((s, c) => s + c.openingBalance, 0)
+      );
+      const tIn = roundMoney(
+        cashInflows.filter((r) => r.currency === currency).reduce((s, r) => s + r.amount, 0)
+      );
+      const tOut = roundMoney(
+        cashOutflows.filter((r) => r.currency === currency).reduce((s, r) => s + r.amount, 0)
+      );
+      const net = roundMoney(tIn - tOut);
+      return {
+        currency,
+        openingBalance: opening,
+        totalCashIn: tIn,
+        totalCashOut: tOut,
+        netCashMovement: net,
+        closingBalance: roundMoney(opening + net),
+        totalCreditSales: roundMoney(
+          creditMovements
+            .filter((r) => r.currency === currency && r.category === 'sale_credit')
+            .reduce((s, r) => s + r.amount, 0)
+        ),
+        totalCreditPurchases: roundMoney(
+          creditMovements
+            .filter((r) => r.currency === currency && r.category === 'purchase_credit')
+            .reduce((s, r) => s + r.amount, 0)
+        ),
+      };
+    });
+
+  const primaryCurrencyTotals =
+    totalsByCurrency.length === 1
+      ? totalsByCurrency[0]
+      : totalsByCurrency.find((t) => t.currency === defaultCurrency) || totalsByCurrency[0];
+
+  const openingBalance = primaryCurrencyTotals
+    ? primaryCurrencyTotals.openingBalance
+    : roundMoney(cashboxSummaries.reduce((s, c) => s + c.openingBalance, 0));
+  const totalCashIn = primaryCurrencyTotals
+    ? primaryCurrencyTotals.totalCashIn
+    : roundMoney(cashInflows.reduce((s, r) => s + r.amount, 0));
+  const totalCashOut = primaryCurrencyTotals
+    ? primaryCurrencyTotals.totalCashOut
+    : roundMoney(cashOutflows.reduce((s, r) => s + r.amount, 0));
   const netCashMovement = roundMoney(totalCashIn - totalCashOut);
 
   return {
@@ -450,6 +513,7 @@ export function buildDailyMovementReport(params: {
     cashInflows,
     cashOutflows,
     creditMovements,
+    totalsByCurrency,
     totals: {
       openingBalance,
       totalCashIn,

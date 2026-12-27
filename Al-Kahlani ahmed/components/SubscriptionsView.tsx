@@ -222,9 +222,9 @@ export function SubscriptionsView() {
     }
   };
 
-  const handleSaveSub = (e: React.FormEvent) => {
+  const handleSaveSub = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = saveSubscription({
+    const res = await saveSubscription({
       id: editingSub?.id,
       licenseKey: licenseKey.trim() || undefined,
       officeName: officeName.trim(),
@@ -240,8 +240,7 @@ export function SubscriptionsView() {
       status: editingSub?.status === 'suspended' ? 'suspended' : 'active',
       notes: notes.trim() || undefined,
     });
-    if (!res.ok && res.error) {
-      pushToast('error', res.error);
+    if (!res.ok) {
       return;
     }
     setModalOpen(false);
@@ -461,7 +460,7 @@ export function SubscriptionsView() {
                     return (
                       <div
                         key={ad.id}
-                        className="rounded-2xl bg-gradient-to-l from-slate-900 via-emerald-950 to-slate-950 text-white border border-amber-400/40 p-4 space-y-3 shadow-sm"
+                        className="rounded-xl bg-slate-900 text-white border border-amber-400/50 p-4 space-y-3"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-start gap-2 min-w-0">
@@ -576,14 +575,14 @@ export function SubscriptionsView() {
                 <div className="text-[11px] text-slate-500">عدد الفروع المسموح بها في الباقة الحالية</div>
               </div>
 
-              <div className="bg-gradient-to-br from-emerald-50 to-sky-50 dark:from-emerald-950/40 dark:to-sky-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl p-5 space-y-2">
-                <div className="font-bold text-emerald-950 dark:text-emerald-200">
+              <div className="bg-slate-900 text-white border border-slate-800 rounded-xl p-5 space-y-2.5">
+                <div className="font-display font-bold text-sm text-white">
                   التجديد أو الترقية المباشرة
                 </div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  <div>{oc.paymentBankOrWallet}: <strong dir="ltr" className="font-mono">{oc.paymentAccountNumber}</strong></div>
+                <div className="text-[11px] text-slate-300 leading-relaxed space-y-0.5">
+                  <div>{oc.paymentBankOrWallet}: <strong dir="ltr" className="font-mono text-amber-300">{oc.paymentAccountNumber}</strong></div>
                   {oc.paymentAccountOldNumber && (
-                    <div>{oc.paymentAccountOldLabel || 'حساب كريمي قديم'}: <strong dir="ltr" className="font-mono">{oc.paymentAccountOldNumber}</strong></div>
+                    <div>{oc.paymentAccountOldLabel || 'حساب كريمي قديم'}: <strong dir="ltr" className="font-mono text-slate-200">{oc.paymentAccountOldNumber}</strong></div>
                   )}
                 </div>
                 <a
@@ -699,22 +698,22 @@ export function SubscriptionsView() {
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid={`subscription-tier-${tier.id}`}
-                    className={`rounded-xl p-5 border space-y-2.5 flex flex-col justify-between transition-transform hover:-translate-y-0.5 cursor-pointer ${
+                    className={`rounded-xl p-5 border space-y-3 flex flex-col justify-between transition-colors cursor-pointer ${
                       tier.highlight
-                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-400 dark:border-emerald-700 shadow-sm hover:border-emerald-600'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-brand-500'
+                        ? 'bg-slate-900 text-white border-emerald-500 dark:bg-emerald-950/40'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-brand-600'
                     }`}
                   >
                     <div className="space-y-1.5">
-                      <div className="font-display font-bold text-sm text-slate-900 dark:text-slate-100">
+                      <div className={`font-display font-bold text-sm ${tier.highlight ? 'text-white' : 'text-slate-900 dark:text-slate-100'}`}>
                         {tier.title}
                       </div>
-                      <div className="text-xl font-bold num text-brand-700 dark:text-emerald-400">
+                      <div className={`text-xl font-extrabold num ${tier.highlight ? 'text-emerald-400' : 'text-brand-700 dark:text-emerald-400'}`}>
                         {tier.price}
                       </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-400">{tier.branches}</p>
+                      <p className={`text-[11px] ${tier.highlight ? 'text-slate-300' : 'text-slate-600 dark:text-slate-400'}`}>{tier.branches}</p>
                     </div>
-                    <div className="pt-2 border-t border-slate-200/70 dark:border-slate-700/60 inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-400">
+                    <div className={`pt-2.5 border-t inline-flex items-center gap-1.5 font-bold ${tier.highlight ? 'border-white/15 text-emerald-300' : 'border-slate-200/70 dark:border-slate-700/60 text-emerald-700 dark:text-emerald-400'}`}>
                       <MessageSquare className="w-3.5 h-3.5" />
                       <span>اشترك الآن عبر واتساب</span>
                       <ExternalLink className="w-3 h-3" />

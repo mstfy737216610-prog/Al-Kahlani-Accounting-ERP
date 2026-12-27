@@ -4,7 +4,6 @@ import {
   Crosshair,
   ExternalLink,
   Globe,
-  Layers,
   Loader2,
   MapPin,
   Minus,
@@ -95,8 +94,8 @@ export function KeylessYemenMap({
   const containerRef = useRef<HTMLDivElement>(null);
   const [center, setCenter] = useState({ lat: 15.1, lng: 44.3 });
   const [zoom, setZoom] = useState(7);
-  const [tileMode, setTileMode] = useState<'osm' | 'satellite'>('osm');
   const [showSatelliteLabels, setShowSatelliteLabels] = useState(true);
+  const [viewportSize, setViewportSize] = useState({ width: 760, height: 520 });
   const [quickQuery, setQuickQuery] = useState('');
   const [quickOpen, setQuickOpen] = useState(false);
   const [placeQuery, setPlaceQuery] = useState('');
@@ -116,10 +115,29 @@ export function KeylessYemenMap({
     originWorldY: number;
   } | null>(null);
 
-  const viewW = containerRef.current?.clientWidth || 760;
-  const viewH = 520;
+  const viewW = viewportSize.width;
+  const viewH = viewportSize.height;
   const centerWorld = useMemo(() => latLngToWorld(center.lat, center.lng, zoom), [center, zoom]);
   const maxTileIdx = Math.pow(2, zoom) - 1;
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setViewportSize((prev) =>
+          prev.width === w && prev.height === h ? prev : { width: w, height: h }
+        );
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const tiles = useMemo(() => {
     const startX = Math.floor((centerWorld.x - viewW / 2) / TILE_SIZE) - 1;
@@ -138,20 +156,15 @@ export function KeylessYemenMap({
       for (let ty = startY; ty <= endY; ty++) {
         if (ty < 0 || ty > maxTileIdx) continue;
         const wrappedX = ((tx % (maxTileIdx + 1)) + (maxTileIdx + 1)) % (maxTileIdx + 1);
-        const url =
-          tileMode === 'osm'
-            ? `https://tile.openstreetmap.org/${zoom}/${wrappedX}/${ty}.png`
-            : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${wrappedX}`;
-        const roadsUrl =
-          tileMode === 'satellite' && showSatelliteLabels
-            ? `https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/${zoom}/${ty}/${wrappedX}`
-            : undefined;
-        const placesUrl =
-          tileMode === 'satellite' && showSatelliteLabels
-            ? `https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/${zoom}/${ty}/${wrappedX}`
-            : undefined;
+        const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${wrappedX}`;
+        const roadsUrl = showSatelliteLabels
+          ? `https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/${zoom}/${ty}/${wrappedX}`
+          : undefined;
+        const placesUrl = showSatelliteLabels
+          ? `https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/${zoom}/${ty}/${wrappedX}`
+          : undefined;
         list.push({
-          key: `${tileMode}-${zoom}-${tx}-${ty}`,
+          key: `sat-${zoom}-${tx}-${ty}`,
           url,
           roadsUrl,
           placesUrl,
@@ -161,7 +174,7 @@ export function KeylessYemenMap({
       }
     }
     return list;
-  }, [centerWorld, viewW, viewH, zoom, maxTileIdx, tileMode, showSatelliteLabels]);
+  }, [centerWorld, viewW, viewH, zoom, maxTileIdx, showSatelliteLabels]);
 
   const pinnedCustomers = useMemo(() => customers.filter((c) => Boolean(c.location)), [customers]);
   const pinnedBranches = useMemo(() => branches.filter((b) => Boolean(b.location)), [branches]);
@@ -176,13 +189,13 @@ export function KeylessYemenMap({
 
   const offlinePlaces = useMemo(() => searchOfflinePlaces(placeQuery, 6), [placeQuery]);
 
-  // Warm lightweight Cache API store for viewed tiles when online so maps keep working offline
+  // Warm lightweight Cache API store for viewed satellite tiles when online so maps keep working offline
   useEffect(() => {
     if (typeof window === 'undefined' || !('caches' in window) || !navigator.onLine) return;
     let cancelled = false;
     const urls = tiles.slice(0, 12).map((t) => t.url);
     void caches
-      .open('alkahlani-map-tiles-v1')
+      .open('alkahlani-map-sat-tiles-v2')
       .then(async (cache) => {
         for (const u of urls) {
           if (cancelled) break;
@@ -464,28 +477,25 @@ export function KeylessYemenMap({
           )}
         </div>
 
+        <span
+          data-testid="map-satellite-only-badge"
+          className="h-8 px-2.5 inline-flex items-center gap-1 text-[11px] font-bold bg-[#0f2942] text-amber-200 border border-[#1b59a3] rounded-[2px]"
+        >
+          <Globe className="w-3.5 h-3.5 text-amber-300" />
+          <span>قمر صناعي فقط</span>
+        </span>
+
         <button
           type="button"
-          onClick={() => setTileMode((m) => (m === 'osm' ? 'satellite' : 'osm'))}
-          className="erp-btn h-8 px-2.5 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+          onClick={() => setShowSatelliteLabels((v) => !v)}
+          data-testid="map-satellite-labels-toggle"
+          className={`erp-btn h-8 px-2.5 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer ${
+            showSatelliteLabels ? 'border-[#1b59a3] bg-[#dcebfa] dark:bg-slate-800' : ''
+          }`}
         >
-          <Layers className="w-3.5 h-3.5 text-[#1b59a3]" />
-          <span>{tileMode === 'osm' ? 'قمر صناعي' : 'خريطة طرق'}</span>
+          <Tag className="w-3.5 h-3.5 text-[#1b59a3]" />
+          <span>{showSatelliteLabels ? 'إخفاء الأسماء والطرق' : 'إظهار الأسماء والطرق'}</span>
         </button>
-
-        {tileMode === 'satellite' && (
-          <button
-            type="button"
-            onClick={() => setShowSatelliteLabels((v) => !v)}
-            data-testid="map-satellite-labels-toggle"
-            className={`erp-btn h-8 px-2.5 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer ${
-              showSatelliteLabels ? 'border-[#1b59a3] bg-[#dcebfa] dark:bg-slate-800' : ''
-            }`}
-          >
-            <Tag className="w-3.5 h-3.5 text-[#1b59a3]" />
-            <span>{showSatelliteLabels ? 'إخفاء الأسماء والطرق' : 'إظهار الأسماء والطرق'}</span>
-          </button>
-        )}
 
         <button
           type="button"
@@ -553,24 +563,29 @@ export function KeylessYemenMap({
         </div>
       )}
 
-      {/* Interactive Slippy Map Canvas (OpenStreetMap / Esri Satellite + Offline Grid Fallback) */}
+      {/* Interactive Satellite Map Canvas (Esri World Imagery + Offline Grid Fallback) */}
       <div
         ref={containerRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={() => setDragState(null)}
-        className={`relative w-full h-[520px] overflow-hidden select-none touch-none bg-[#d8e6f3] dark:bg-slate-900 ${
+        onWheel={(e) => {
+          e.preventDefault();
+          const delta = e.deltaY < 0 ? 1 : -1;
+          setZoom((z) => Math.max(5, Math.min(18, z + delta)));
+        }}
+        className={`relative w-full h-[520px] overflow-hidden select-none touch-none bg-[#0d1c2b] ${
           pinTarget ? 'cursor-crosshair' : dragState?.active ? 'cursor-grabbing' : 'cursor-grab'
         }`}
         dir="ltr"
       >
-        {/* Subtle offline grid background visible when tiles fail offline */}
+        {/* Subtle offline grid background visible when satellite tiles fail offline */}
         <div
-          className="absolute inset-0 opacity-35 pointer-events-none"
+          className="absolute inset-0 opacity-20 pointer-events-none"
           style={{
             backgroundImage:
-              'linear-gradient(to right, #84a5cc 1px, transparent 1px), linear-gradient(to bottom, #84a5cc 1px, transparent 1px)',
+              'linear-gradient(to right, #3b638f 1px, transparent 1px), linear-gradient(to bottom, #3b638f 1px, transparent 1px)',
             backgroundSize: '48px 48px',
           }}
         />
@@ -871,8 +886,8 @@ export function KeylessYemenMap({
         )}
 
         {/* Coordinates & Attribution bar */}
-        <div className="absolute bottom-1 left-1 z-10 px-2 py-0.5 bg-white/85 dark:bg-slate-900/85 text-[10px] font-mono text-slate-700 dark:text-slate-300 rounded-[2px] border border-[#9bb7d8]">
-          {center.lat.toFixed(4)}, {center.lng.toFixed(4)} | Z{zoom} | © OpenStreetMap / Esri
+        <div className="absolute bottom-1 left-1 z-10 px-2 py-0.5 bg-slate-950/80 text-[10px] font-mono text-slate-100 rounded-[2px] border border-slate-600">
+          {center.lat.toFixed(4)}, {center.lng.toFixed(4)} | Z{zoom} | © Esri Satellite
         </div>
       </div>
     </div>

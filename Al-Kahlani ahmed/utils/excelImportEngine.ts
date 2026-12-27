@@ -1,4 +1,5 @@
 import type {
+  Account,
   Branch,
   Customer,
   CustomerGroup,
@@ -6,11 +7,12 @@ import type {
   ItemExtraUnit,
   JournalEntry,
   OpeningBalanceRecord,
+  ProductLedgerEntry,
   Region,
   SmartNumberingConfig,
   Supplier,
 } from '../types/accounting';
-import { normalizeArabicText } from './erpHelpers';
+import { cleanDisplayArabicText, normalizeArabicText } from './erpHelpers';
 import { buildJournalEntryFromOpeningBalance, type JournalActor } from './journalEngine';
 import { generateNextGroupCode, generateNextSmartCode } from './rbacNumbering';
 import { stampSyncMetadata } from './cloudSyncService';
@@ -61,6 +63,9 @@ export interface AnnotatedCustomerImportRow extends RawCustomerImportRow {
   duplicateStatus: ImportDuplicateStatus;
   duplicateReason?: string;
   matchedLabel?: string;
+  warningMessage?: string;
+  phoneWarning?: boolean;
+  codeWarning?: boolean;
   willCreateGroup: boolean;
   willCreateRegion: boolean;
 }
@@ -70,6 +75,9 @@ export interface AnnotatedSupplierImportRow extends RawSupplierImportRow {
   duplicateStatus: ImportDuplicateStatus;
   duplicateReason?: string;
   matchedLabel?: string;
+  warningMessage?: string;
+  phoneWarning?: boolean;
+  codeWarning?: boolean;
 }
 
 export interface AnnotatedItemImportRow extends RawItemImportRow {
@@ -233,7 +241,7 @@ export function normalizeExcelCellString(val: unknown): string {
     if (Number.isInteger(val)) return String(val);
     return String(val);
   }
-  return String(val).replace(/[\u200e\u200f]/g, '').trim();
+  return cleanDisplayArabicText(String(val));
 }
 
 export function normalizeHeaderKey(key: string): string {
@@ -466,44 +474,51 @@ export function annotateCustomerImportRows(params: {
     let duplicateStatus: ImportDuplicateStatus = 'unique';
     let duplicateReason: string | undefined;
     let matchedLabel: string | undefined;
+    const warnings: string[] = [];
+    let phoneWarning = false;
+    let codeWarning = false;
 
     const sysMatchName = nKey ? sysByName.get(nKey) : undefined;
     const sysMatchPhone = pKey ? sysByPhone.get(pKey) : undefined;
     const sysMatchCode = cKey ? sysByCode.get(cKey) : undefined;
 
-    if (sysMatchName || sysMatchPhone || sysMatchCode) {
+    if (sysMatchName) {
       duplicateStatus = 'duplicate_in_system';
-      const match = sysMatchName || sysMatchPhone || sysMatchCode!;
-      matchedLabel = `${match.name}${match.code ? ` (${match.code})` : ''}`;
-      duplicateReason = sysMatchName
-        ? 'مسجل مسبقاً في النظام (نفس الاسم)'
-        : sysMatchPhone
-          ? 'مسجل مسبقاً في النظام (نفس رقم الهاتف)'
-          : 'مسجل مسبقاً في النظام (نفس الكود)';
+      matchedLabel = `${sysMatchName.name}${sysMatchName.code ? ` (${sysMatchName.code})` : ''}`;
+      duplicateReason = 'مسجل مسبقاً في النظام (نفس الاسم)';
       duplicateSystemCount++;
     } else {
       const fileMatchName = nKey ? seenNames.get(nKey) : undefined;
-      const fileMatchPhone = pKey ? seenPhones.get(pKey) : undefined;
-      const fileMatchCode = cKey ? seenCodes.get(cKey) : undefined;
-      if (fileMatchName || fileMatchPhone || fileMatchCode) {
+      if (fileMatchName) {
         duplicateStatus = 'duplicate_in_file';
-        const match = fileMatchName || fileMatchPhone || fileMatchCode!;
-        matchedLabel = match.name;
-        duplicateReason = fileMatchName
-          ? 'مكرر داخل ملف Excel (نفس الاسم)'
-          : fileMatchPhone
-            ? 'مكرر داخل ملف Excel (نفس رقم الهاتف)'
-            : 'مكرر داخل ملف Excel (نفس الكود)';
+        matchedLabel = fileMatchName.name;
+        duplicateReason = 'مكرر داخل ملف Excel (نفس الاسم)';
         duplicateFileCount++;
       } else {
         uniqueCount++;
+        const fileMatchPhone = pKey ? seenPhones.get(pKey) : undefined;
+        const fileMatchCode = cKey ? seenCodes.get(cKey) : undefined;
+        if (sysMatchPhone) {
+          phoneWarning = true;
+          warnings.push(`الهاتف مشترك مع العميل «${sysMatchPhone.name}»`);
+        } else if (fileMatchPhone) {
+          phoneWarning = true;
+          warnings.push(`الهاتف مشترك داخل الملف مع «${fileMatchPhone.name}»`);
+        }
+        if (sysMatchCode) {
+          codeWarning = true;
+          warnings.push(`الكود (${r.explicitCode}) مستخدم لـ «${sysMatchCode.name}» — سيُولَّد كود جديد تلقائياً`);
+        } else if (fileMatchCode) {
+          codeWarning = true;
+          warnings.push(`الكود (${r.explicitCode}) مكرر بالملف — سيُولَّد كود جديد تلقائياً`);
+        }
         if (nKey) seenNames.set(nKey, r);
-        if (pKey) seenPhones.set(pKey, r);
-        if (cKey) seenCodes.set(cKey, r);
+        if (pKey && !seenPhones.has(pKey)) seenPhones.set(pKey, r);
+        if (cKey && !seenCodes.has(cKey)) seenCodes.set(cKey, r);
       }
     }
 
-    const gName = r.groupName.trim();
+    const gName = cleanDisplayArabicText(r.groupName);
     const gKey = normalizeArabicText(gName);
     const willCreateGroup = Boolean(gKey && !existingGroupKeys.has(gKey));
     if (willCreateGroup && !queuedGroupKeys.has(gKey)) {
@@ -511,7 +526,7 @@ export function annotateCustomerImportRows(params: {
       newGroupsToCreate.push(gName);
     }
 
-    const regName = r.regionName.trim();
+    const regName = cleanDisplayArabicText(r.regionName);
     const regKey = normalizeArabicText(regName);
     const willCreateRegion = Boolean(regKey && !existingRegionKeys.has(regKey));
     if (willCreateRegion && !queuedRegionKeys.has(regKey)) {
@@ -521,10 +536,16 @@ export function annotateCustomerImportRows(params: {
 
     return {
       ...r,
+      name: cleanDisplayArabicText(r.name),
+      regionName: regName,
+      groupName: gName,
       rowNumber: idx + 1,
       duplicateStatus,
       duplicateReason,
       matchedLabel,
+      warningMessage: warnings.length > 0 ? warnings.join(' · ') : undefined,
+      phoneWarning,
+      codeWarning,
       willCreateGroup,
       willCreateRegion,
     };
@@ -581,45 +602,60 @@ export function annotateSupplierImportRows(params: {
     let duplicateStatus: ImportDuplicateStatus = 'unique';
     let duplicateReason: string | undefined;
     let matchedLabel: string | undefined;
+    const warnings: string[] = [];
+    let phoneWarning = false;
+    let codeWarning = false;
 
     const sysMatchName = nKey ? sysByName.get(nKey) : undefined;
     const sysMatchPhone = pKey ? sysByPhone.get(pKey) : undefined;
     const sysMatchCode = cKey ? sysByCode.get(cKey) : undefined;
 
-    if (sysMatchName || sysMatchPhone || sysMatchCode) {
+    if (sysMatchName) {
       duplicateStatus = 'duplicate_in_system';
-      const match = sysMatchName || sysMatchPhone || sysMatchCode!;
-      matchedLabel = `${match.name}${match.code ? ` (${match.code})` : ''}`;
-      duplicateReason = sysMatchName
-        ? 'مورد مسجل مسبقاً في النظام (نفس الاسم)'
-        : sysMatchPhone
-          ? 'مورد مسجل مسبقاً (نفس رقم الهاتف)'
-          : 'مورد مسجل مسبقاً (نفس الكود)';
+      matchedLabel = `${sysMatchName.name}${sysMatchName.code ? ` (${sysMatchName.code})` : ''}`;
+      duplicateReason = 'مورد مسجل مسبقاً في النظام (نفس الاسم)';
       duplicateSystemCount++;
     } else {
       const fileMatchName = nKey ? seenNames.get(nKey) : undefined;
-      const fileMatchPhone = pKey ? seenPhones.get(pKey) : undefined;
-      const fileMatchCode = cKey ? seenCodes.get(cKey) : undefined;
-      if (fileMatchName || fileMatchPhone || fileMatchCode) {
+      if (fileMatchName) {
         duplicateStatus = 'duplicate_in_file';
-        const match = fileMatchName || fileMatchPhone || fileMatchCode!;
-        matchedLabel = match.name;
-        duplicateReason = 'مكرر داخل ملف Excel';
+        matchedLabel = fileMatchName.name;
+        duplicateReason = 'مكرر داخل ملف Excel (نفس الاسم)';
         duplicateFileCount++;
       } else {
         uniqueCount++;
+        const fileMatchPhone = pKey ? seenPhones.get(pKey) : undefined;
+        const fileMatchCode = cKey ? seenCodes.get(cKey) : undefined;
+        if (sysMatchPhone) {
+          phoneWarning = true;
+          warnings.push(`الهاتف مشترك مع المورد «${sysMatchPhone.name}»`);
+        } else if (fileMatchPhone) {
+          phoneWarning = true;
+          warnings.push(`الهاتف مشترك بالملف مع «${fileMatchPhone.name}»`);
+        }
+        if (sysMatchCode) {
+          codeWarning = true;
+          warnings.push(`الكود (${r.explicitCode}) مستخدم لـ «${sysMatchCode.name}» — سيُولَّد كود جديد تلقائياً`);
+        } else if (fileMatchCode) {
+          codeWarning = true;
+          warnings.push(`الكود (${r.explicitCode}) مكرر بالملف — سيُولَّد كود جديد تلقائياً`);
+        }
         if (nKey) seenNames.set(nKey, r);
-        if (pKey) seenPhones.set(pKey, r);
-        if (cKey) seenCodes.set(cKey, r);
+        if (pKey && !seenPhones.has(pKey)) seenPhones.set(pKey, r);
+        if (cKey && !seenCodes.has(cKey)) seenCodes.set(cKey, r);
       }
     }
 
     return {
       ...r,
+      name: cleanDisplayArabicText(r.name),
       rowNumber: idx + 1,
       duplicateStatus,
       duplicateReason,
       matchedLabel,
+      warningMessage: warnings.length > 0 ? warnings.join(' · ') : undefined,
+      phoneWarning,
+      codeWarning,
     };
   });
 
@@ -831,7 +867,7 @@ export function executeCustomerExcelImportBatch(params: {
   let skippedInvalid = 0;
 
   rows.forEach((raw, idx) => {
-    const trimmedName = (raw.name || '').trim();
+    const trimmedName = cleanDisplayArabicText(raw.name || '');
     if (!trimmedName) {
       skippedInvalid++;
       return;
@@ -839,17 +875,11 @@ export function executeCustomerExcelImportBatch(params: {
 
     const nameKey = normalizeArabicText(trimmedName);
     const phoneKey = normalizePhoneForDedupe(raw.phone);
-    const codeKey = normalizeCodeForDedupe(raw.explicitCode);
 
-    if (preventDuplicates) {
-      const isDup =
-        (nameKey && existingNameKeys.has(nameKey)) ||
-        (phoneKey && existingPhoneKeys.has(phoneKey)) ||
-        (codeKey && existingCodeKeys.has(codeKey));
-      if (isDup) {
-        skippedDuplicates++;
-        return;
-      }
+    // Strict auto-skip ONLY on exact normalized name match (phone/code collisions are handled gracefully)
+    if (preventDuplicates && nameKey && existingNameKeys.has(nameKey)) {
+      skippedDuplicates++;
+      return;
     }
 
     // 1) Resolve or auto-create Region
@@ -1077,7 +1107,7 @@ export function executeSupplierExcelImportBatch(params: {
   let skippedInvalid = 0;
 
   rows.forEach((raw, idx) => {
-    const trimmedName = (raw.name || '').trim();
+    const trimmedName = cleanDisplayArabicText(raw.name || '');
     if (!trimmedName) {
       skippedInvalid++;
       return;
@@ -1085,17 +1115,11 @@ export function executeSupplierExcelImportBatch(params: {
 
     const nameKey = normalizeArabicText(trimmedName);
     const phoneKey = normalizePhoneForDedupe(raw.phone);
-    const codeKey = normalizeCodeForDedupe(raw.explicitCode);
 
-    if (preventDuplicates) {
-      const isDup =
-        (nameKey && existingNameKeys.has(nameKey)) ||
-        (phoneKey && existingPhoneKeys.has(phoneKey)) ||
-        (codeKey && existingCodeKeys.has(codeKey));
-      if (isDup) {
-        skippedDuplicates++;
-        return;
-      }
+    // Strict auto-skip ONLY on exact normalized name match (phone/code collisions handled gracefully)
+    if (preventDuplicates && nameKey && existingNameKeys.has(nameKey)) {
+      skippedDuplicates++;
+      return;
     }
 
     const explicitTrimmed = (raw.explicitCode || '').trim();
@@ -1181,9 +1205,16 @@ export function executeItemExcelImportBatch(params: {
   rows: RawItemImportRow[];
   branchId: string;
   targetWarehouseId: string;
+  targetWarehouseName?: string;
   existingItems: InventoryItem[];
   existingGroups: string[];
   existingUnits: string[];
+  accounts?: Account[];
+  existingJournalEntries?: JournalEntry[];
+  actor?: JournalActor;
+  actorName?: string;
+  todayIso?: string;
+  sourceFileName?: string;
   nowIso: string;
   ownerUserId: string;
   preventDuplicates?: boolean;
@@ -1191,6 +1222,9 @@ export function executeItemExcelImportBatch(params: {
   createdItems: InventoryItem[];
   addedGroups: string[];
   addedUnits: string[];
+  productLedgerEntries: ProductLedgerEntry[];
+  openingBalances: OpeningBalanceRecord[];
+  journalEntries: JournalEntry[];
   skippedDuplicates: number;
   skippedInvalid: number;
 } {
@@ -1198,14 +1232,22 @@ export function executeItemExcelImportBatch(params: {
     rows,
     branchId,
     targetWarehouseId,
+    targetWarehouseName,
     existingItems,
     existingGroups,
     existingUnits,
+    accounts,
+    existingJournalEntries = [],
+    actor,
+    actorName = 'مدير النظام',
+    todayIso,
+    sourceFileName = 'Excel',
     nowIso,
     ownerUserId,
     preventDuplicates = true,
   } = params;
 
+  const effectiveDate = todayIso || nowIso.slice(0, 10);
   const idToken = nowIso.replace(/[^0-9]/g, '').slice(-8);
   const scopedItems = existingItems.filter((i) => i.branchId === branchId);
   const existingNameKeys = new Set(scopedItems.map((i) => normalizeArabicText(i.name)).filter(Boolean));
@@ -1222,6 +1264,10 @@ export function executeItemExcelImportBatch(params: {
   const addedGroups: string[] = [];
   const addedUnits: string[] = [];
   const createdItems: InventoryItem[] = [];
+  const productLedgerEntries: ProductLedgerEntry[] = [];
+  const openingBalances: OpeningBalanceRecord[] = [];
+  const journalEntries: JournalEntry[] = [];
+  let accumulatedJournalEntries = [...existingJournalEntries];
   let skippedDuplicates = 0;
   let skippedInvalid = 0;
 
@@ -1328,10 +1374,77 @@ export function executeItemExcelImportBatch(params: {
     );
 
     createdItems.push(item);
+    if (targetWarehouseId && openingQty > 0) {
+      const ledgerRec: ProductLedgerEntry = stampSyncMetadata(
+        {
+          id: makeBatchId('led', idx, idToken),
+          branchId,
+          warehouseId: targetWarehouseId,
+          itemId: item.id,
+          itemName: item.name,
+          date: effectiveDate,
+          movementType: 'adjustment',
+          referenceNumber: `OB-ITM-${item.code}`,
+          qtyIn: openingQty,
+          qtyOut: 0,
+          balanceAfter: openingQty,
+          unitCost: costPrice,
+          notes: `رصيد افتتاحي من استيراد Excel (${sourceFileName})`,
+          createdAt: nowIso,
+        },
+        { userId: ownerUserId, branchId, nowIso }
+      );
+      productLedgerEntries.push(ledgerRec);
+
+      const openingValue = Number((openingQty * costPrice).toFixed(2));
+      if (openingValue > 0) {
+        const openingRec: OpeningBalanceRecord = {
+          id: makeBatchId('obi', idx, idToken),
+          kind: 'item',
+          branchId,
+          date: effectiveDate,
+          entityId: item.id,
+          entityName: `${item.code} · ${item.name}`,
+          warehouseId: targetWarehouseId,
+          warehouseName: targetWarehouseName,
+          quantity: openingQty,
+          unitCost: costPrice,
+          amount: openingValue,
+          sourceKind: 'ledger_transfer',
+          ledgerBookRef: `OB-ITM-${item.code}`,
+          notes: `رصيد مخزون افتتاحي (${sourceFileName})`,
+          createdByName: actorName,
+          createdAt: nowIso,
+        };
+        openingBalances.push(openingRec);
+        if (accounts && accounts.length > 0) {
+          const je = buildJournalEntryFromOpeningBalance({
+            opening: openingRec,
+            accounts,
+            existingEntries: accumulatedJournalEntries,
+            actor: actor ?? { id: ownerUserId, fullName: actorName },
+            ownerUserId,
+          });
+          if (je) {
+            journalEntries.push(je);
+            accumulatedJournalEntries = [je, ...accumulatedJournalEntries];
+          }
+        }
+      }
+    }
     if (nameKey) existingNameKeys.add(nameKey);
     if (barKey) existingBarcodeKeys.add(barKey);
     existingCodeKeys.add(normalizeCodeForDedupe(resolvedCode));
   });
 
-  return { createdItems, addedGroups, addedUnits, skippedDuplicates, skippedInvalid };
+  return {
+    createdItems,
+    addedGroups,
+    addedUnits,
+    productLedgerEntries,
+    openingBalances,
+    journalEntries,
+    skippedDuplicates,
+    skippedInvalid,
+  };
 }

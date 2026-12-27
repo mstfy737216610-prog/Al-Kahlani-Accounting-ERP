@@ -18,7 +18,7 @@ import {
   type RawItemImportRow,
   type RawSupplierImportRow,
 } from '../utils/excelImportEngine';
-import { normalizeArabicText } from '../utils/erpHelpers';
+import { normalizeArabicText, triggerBinaryFileDownload } from '../utils/erpHelpers';
 
 export type ExcelImportKind = 'customers' | 'suppliers' | 'items';
 
@@ -30,13 +30,28 @@ const KNOWN_HEADERS_BY_KIND: Record<ExcelImportKind, string[]> = {
   items: ['الكود', 'الباركود', 'اسم الصنف', 'الصنف', 'المجموعة', 'الوحدة', 'الوحدة الكبرى', 'معامل التحويل', 'سعر التكلفة', 'سعر البيع', 'الكمية الافتتاحية', 'الكمية', 'حد الطلب', 'تاريخ الانتهاء', 'name', 'unit', 'price', 'cost', 'qty'],
 };
 
+const MAX_EXCEL_FILE_BYTES = 10 * 1024 * 1024; // 10 MB safety limit
+const MAX_EXCEL_ROWS = 5000;
+
+function sanitizeParsedRow(row: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of Object.entries(row || {})) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
 function sanitizeCsvCell(val: string | number): string {
   let s = String(val ?? '');
   if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 }
 
-function downloadTemplate(kind: ExcelImportKind) {
+function downloadTemplate(
+  kind: ExcelImportKind,
+  onNotify?: (kind: 'success' | 'info', msg: string) => void
+) {
   let headers: string[] = [];
   let sample: (string | number)[] = [];
   let filename = '';
@@ -91,22 +106,23 @@ function downloadTemplate(kind: ExcelImportKind) {
     filename = 'نموذج-استيراد-الاصناف-بضاعة-اول-المدة';
   }
 
-  const androidBridge = (
-    window as unknown as {
-      AlKahlaniAndroid?: { saveTextFile?: (name: string, content: string, mime: string) => boolean };
-    }
-  ).AlKahlaniAndroid;
-
-  if (androidBridge && typeof androidBridge.saveTextFile === 'function') {
-    const csv = '\uFEFF' + headers.map(sanitizeCsvCell).join(',') + '\n' + sample.map(sanitizeCsvCell).join(',') + '\n';
-    androidBridge.saveTextFile(`${filename}.csv`, csv, 'text/csv;charset=utf-8');
-    return;
-  }
-
   const ws = XLSX.utils.aoa_to_sheet([headers, sample]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'البيانات');
-  XLSX.writeFile(wb, `${filename}.xlsx`);
+  const xlsxOut = XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer | Uint8Array;
+  const bytes = xlsxOut instanceof Uint8Array ? xlsxOut : new Uint8Array(xlsxOut);
+  const fullName = `${filename}.xlsx`;
+  const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  triggerBinaryFileDownload(fullName, bytes, mime);
+  const hasAndroid = Boolean(
+    (window as unknown as { AlKahlaniAndroid?: { saveBase64File?: unknown } }).AlKahlaniAndroid?.saveBase64File
+  );
+  onNotify?.(
+    'success',
+    hasAndroid
+      ? `تم حفظ نموذج Excel في التنزيلات/AlKahlani/${fullName}`
+      : `تم تحميل نموذج Excel الجاهز: ${fullName}`
+  );
 }
 
 interface ExcelImportModalProps {
@@ -131,6 +147,7 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
   const [supRows, setSupRows] = useState<RawSupplierImportRow[]>([]);
   const [itemRows, setItemRows] = useState<RawItemImportRow[]>([]);
   const [preventDuplicates, setPreventDuplicates] = useState(true);
+  const [excludedRowNums, setExcludedRowNums] = useState<Set<number>>(new Set());
   const [previewFilter, setPreviewFilter] = useState<PreviewFilterMode>('all');
   const [previewSearch, setPreviewSearch] = useState('');
   const workbookRef = useRef<XLSX.WorkBook | null>(null);
@@ -166,6 +183,7 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
     setCusRows([]);
     setSupRows([]);
     setItemRows([]);
+    setExcludedRowNums(new Set());
     setPreviewFilter('all');
     setPreviewSearch('');
   }, [open, kind]);
@@ -296,15 +314,20 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
     const headerRowIdx = detectExcelHeaderRowIndex(matrix, KNOWN_HEADERS_BY_KIND[kind]);
     setDetectedHeaderRow(headerRowIdx + 1);
 
-    const json = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+    const rawJson = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
       defval: '',
       range: headerRowIdx,
       raw: true,
     });
-    if (json.length === 0) {
+    if (rawJson.length === 0) {
       setErrorMsg('ورقة الإكسل فارغة — تأكد من وجود صف عناوين وصفوف بيانات.');
       return;
     }
+    if (rawJson.length > MAX_EXCEL_ROWS) {
+      setErrorMsg(`عدد الصفوف (${rawJson.length.toLocaleString('en-US')}) يتجاوز الحد الآمن (${MAX_EXCEL_ROWS.toLocaleString('en-US')} صف). قسّم الملف إلى دفعات أصغر.`);
+      return;
+    }
+    const json = rawJson.map(sanitizeParsedRow);
 
     let skippedSummaryRows = 0;
 
@@ -446,6 +469,12 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
     setPreviewFilter('all');
     setPreviewSearch('');
 
+    if (file.size > MAX_EXCEL_FILE_BYTES) {
+      setErrorMsg('حجم الملف يتجاوز الحد الأقصى المسموح به (10 ميجابايت). يرجى تقليل حجم الملف أو تقسيمه.');
+      if (e.target) e.target.value = '';
+      return;
+    }
+
     try {
       const buf = await file.arrayBuffer();
       const lower = file.name.toLowerCase();
@@ -472,8 +501,9 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
 
   const confirmImport = () => {
     if (kind === 'customers') {
+      const activeRows = cusRows.filter((_, idx) => !excludedRowNums.has(idx + 1));
       const res = importExcelCustomers({
-        rows: cusRows,
+        rows: activeRows,
         sourceFileName: fileName || 'Excel',
         preventDuplicates,
       });
@@ -503,8 +533,9 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
     }
 
     if (kind === 'suppliers') {
+      const activeRows = supRows.filter((_, idx) => !excludedRowNums.has(idx + 1));
       const res = importExcelSuppliers({
-        rows: supRows,
+        rows: activeRows,
         sourceFileName: fileName || 'Excel',
         preventDuplicates,
       });
@@ -533,6 +564,7 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
     const res = importExcelItems({
       rows: itemRows,
       targetWarehouseId: targetWh,
+      sourceFileName: fileName || 'Excel',
       preventDuplicates,
     });
     if (!res.ok) {
@@ -642,7 +674,7 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => downloadTemplate(kind)}
+                onClick={() => downloadTemplate(kind, (k, m) => pushToast(k, m))}
                 className="erp-btn h-8 px-3 inline-flex items-center gap-1.5 font-bold cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 text-[#1b59a3]" />
@@ -695,7 +727,7 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
                 className="w-4 h-4 accent-emerald-700"
               />
               <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-              <span>فلتر منع تكرار الحسابات عند الاستيراد (تخطي المسجل مسبقاً في النظام أو المكرر بالملف تلقائياً)</span>
+              <span>فلتر منع تكرار الأسماء فقط (الهاتف المشترك يظهر كتحذير قابل للتجاوز، وتصادم الكود يولّد كوداً جديداً تلقائياً)</span>
             </label>
             {totalCount > 0 && (
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
@@ -931,14 +963,39 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
                     {kind === 'customers' &&
                       filteredCusRows.slice(0, 150).map((r) => {
                         const isDup = r.duplicateStatus !== 'unique';
+                        const isExcluded = excludedRowNums.has(r.rowNumber);
+                        const hasWarning = !isDup && Boolean(r.warningMessage);
                         return (
                           <tr
                             key={r.rowNumber}
-                            className={isDup ? 'bg-amber-50/75 dark:bg-amber-950/20 text-slate-600 dark:text-slate-400' : ''}
+                            className={
+                              isDup
+                                ? 'bg-amber-50/75 dark:bg-amber-950/20 text-slate-600 dark:text-slate-400'
+                                : isExcluded
+                                  ? 'bg-slate-100 dark:bg-slate-900 opacity-50 line-through'
+                                  : hasWarning
+                                    ? 'bg-yellow-50/60 dark:bg-yellow-950/15'
+                                    : ''
+                            }
                           >
                             <td className="py-1 px-2 text-center font-mono">{r.rowNumber}</td>
-                            <td className="py-1 px-2 text-center font-mono">{r.explicitCode || 'تلقائي'}</td>
-                            <td className="py-1 px-2 font-semibold">{r.name}</td>
+                            <td className="py-1 px-2 text-center font-mono">
+                              {r.codeWarning ? (
+                                <span title={r.warningMessage} className="text-amber-700 dark:text-amber-400 font-bold">
+                                  تلقائي*
+                                </span>
+                              ) : (
+                                r.explicitCode || 'تلقائي'
+                              )}
+                            </td>
+                            <td className="py-1 px-2 font-semibold">
+                              <div>{r.name}</div>
+                              {hasWarning && (
+                                <div className="text-[10px] text-amber-800 dark:text-amber-300 font-normal mt-0.5">
+                                  ⚠ {r.warningMessage}
+                                </div>
+                              )}
+                            </td>
                             <td className="py-1 px-2 text-center font-mono">{r.phone || '—'}</td>
                             <td className="py-1 px-2 text-center">
                               {r.regionName || 'افتراضي'}
@@ -966,12 +1023,29 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 rounded-[2px]"
                                 >
                                   <AlertTriangle className="w-3 h-3" />
-                                  {preventDuplicates ? 'مكرر (مستبعد)' : 'مكرر'}
+                                  {preventDuplicates ? 'مكرر اسم (مستبعد)' : 'مكرر اسم'}
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-900 dark:text-emerald-200 rounded-[2px]">
-                                  جديد
-                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExcludedRowNums((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(r.rowNumber)) next.delete(r.rowNumber);
+                                      else next.add(r.rowNumber);
+                                      return next;
+                                    })
+                                  }
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded-[2px] cursor-pointer ${
+                                    isExcluded
+                                      ? 'bg-slate-200 text-slate-700'
+                                      : hasWarning
+                                        ? 'bg-yellow-100 text-yellow-900 border border-yellow-300'
+                                        : 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-900 dark:text-emerald-200'
+                                  }`}
+                                >
+                                  {isExcluded ? 'مستبعد يدوياً' : hasWarning ? 'جديد (تحذير)' : 'جديد'}
+                                </button>
                               )}
                             </td>
                           </tr>
@@ -981,14 +1055,39 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
                     {kind === 'suppliers' &&
                       filteredSupRows.slice(0, 150).map((r) => {
                         const isDup = r.duplicateStatus !== 'unique';
+                        const isExcluded = excludedRowNums.has(r.rowNumber);
+                        const hasWarning = !isDup && Boolean(r.warningMessage);
                         return (
                           <tr
                             key={r.rowNumber}
-                            className={isDup ? 'bg-amber-50/75 dark:bg-amber-950/20 text-slate-600 dark:text-slate-400' : ''}
+                            className={
+                              isDup
+                                ? 'bg-amber-50/75 dark:bg-amber-950/20 text-slate-600 dark:text-slate-400'
+                                : isExcluded
+                                  ? 'bg-slate-100 dark:bg-slate-900 opacity-50 line-through'
+                                  : hasWarning
+                                    ? 'bg-yellow-50/60 dark:bg-yellow-950/15'
+                                    : ''
+                            }
                           >
                             <td className="py-1 px-2 text-center font-mono">{r.rowNumber}</td>
-                            <td className="py-1 px-2 text-center font-mono">{r.explicitCode || 'تلقائي'}</td>
-                            <td className="py-1 px-2 font-semibold">{r.name}</td>
+                            <td className="py-1 px-2 text-center font-mono">
+                              {r.codeWarning ? (
+                                <span title={r.warningMessage} className="text-amber-700 dark:text-amber-400 font-bold">
+                                  تلقائي*
+                                </span>
+                              ) : (
+                                r.explicitCode || 'تلقائي'
+                              )}
+                            </td>
+                            <td className="py-1 px-2 font-semibold">
+                              <div>{r.name}</div>
+                              {hasWarning && (
+                                <div className="text-[10px] text-amber-800 dark:text-amber-300 font-normal mt-0.5">
+                                  ⚠ {r.warningMessage}
+                                </div>
+                              )}
+                            </td>
                             <td className="py-1 px-2 text-center font-mono">{r.phone || '—'}</td>
                             <td className="py-1 px-2 text-center">{r.city}</td>
                             <td className="py-1 px-2 text-left font-mono font-bold">
@@ -1001,12 +1100,29 @@ export function ExcelImportModal({ open, kind, onClose }: ExcelImportModalProps)
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 rounded-[2px]"
                                 >
                                   <AlertTriangle className="w-3 h-3" />
-                                  {preventDuplicates ? 'مكرر (مستبعد)' : 'مكرر'}
+                                  {preventDuplicates ? 'مكرر اسم (مستبعد)' : 'مكرر اسم'}
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-900 dark:text-emerald-200 rounded-[2px]">
-                                  جديد
-                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExcludedRowNums((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(r.rowNumber)) next.delete(r.rowNumber);
+                                      else next.add(r.rowNumber);
+                                      return next;
+                                    })
+                                  }
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded-[2px] cursor-pointer ${
+                                    isExcluded
+                                      ? 'bg-slate-200 text-slate-700'
+                                      : hasWarning
+                                        ? 'bg-yellow-100 text-yellow-900 border border-yellow-300'
+                                        : 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-900 dark:text-emerald-200'
+                                  }`}
+                                >
+                                  {isExcluded ? 'مستبعد يدوياً' : hasWarning ? 'جديد (تحذير)' : 'جديد'}
+                                </button>
                               )}
                             </td>
                           </tr>

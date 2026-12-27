@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, CloudDownload, Copy, Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { LoginScreen } from './components/LoginScreen';
+import { OwnerPortalView } from './components/OwnerPortalView';
+import { DatabaseSetupWizardModal } from './components/DatabaseSetupWizardModal';
 import { Layout } from './components/Layout';
 import { DashboardView } from './components/DashboardView';
+import { DefinitionsHubView } from './components/DefinitionsHubView';
 import { InvoicesView } from './components/InvoicesView';
 import { QuotesView } from './components/QuotesView';
 import { VouchersView } from './components/VouchersView';
@@ -20,13 +23,13 @@ import { FinanceHubView } from './components/FinanceHubView';
 import { OperationsHubView } from './components/OperationsHubView';
 import { WorkspaceHubView } from './components/WorkspaceHubView';
 import { AdminView } from './components/AdminView';
-import { OwnerPortalView } from './components/OwnerPortalView';
 import { SubscriptionsView } from './components/SubscriptionsView';
 import { SettingsView } from './components/SettingsView';
 import { SyncMergeView } from './components/SyncMergeView';
 import { AuditLogView } from './components/AuditLogView';
 import { AlertsCenterView } from './components/AlertsCenterView';
-import { DatabaseSetupWizardModal } from './components/DatabaseSetupWizardModal';
+import { MobileAppShell } from './mobile/MobileAppShell';
+import { useDeviceLayout } from './hooks/useDeviceLayout';
 import { checkAndroidSecurityIntegrity, getAndroidBridge } from './utils/databaseEngine';
 import { resolveTenantId } from './utils/cloudSyncService';
 import {
@@ -501,7 +504,6 @@ function AppShell() {
   const {
     state,
     currentUser,
-    activeNav,
     todayIso,
     isOwnerPortal,
     isOwnerPreviewingSubscriber,
@@ -509,6 +511,7 @@ function AppShell() {
     subscriptionAccess,
     updateSettings,
   } = useStore();
+  const deviceLayout = useDeviceLayout();
   const [licVersion, setLicVersion] = useState(0);
   const [androidSecurityWarning, setAndroidSecurityWarning] = useState<string>('');
 
@@ -645,33 +648,13 @@ function AppShell() {
           </span>
         </div>
       )}
-      <Layout>
-        {activeNav === 'dashboard' && <DashboardView />}
-        {activeNav === 'sales' && <InvoicesView invoiceType="sale" />}
-        {activeNav === 'purchases' && <InvoicesView invoiceType="purchase" />}
-        {activeNav === 'sales_return' && <InvoicesView invoiceType="sale_return" />}
-        {activeNav === 'purchases_return' && <InvoicesView invoiceType="purchase_return" />}
-        {activeNav === 'quotes' && <QuotesView />}
-        {activeNav === 'vouchers' && <VouchersView />}
-        {activeNav === 'warehouses' && <WarehousesHubView />}
-        {activeNav === 'transfers' && <TransfersView />}
-        {activeNav === 'warehouse_entries' && <WarehouseEntriesView />}
-        {activeNav === 'inventory' && <InventoryView />}
-        {activeNav === 'parties' && <PartiesView />}
-        {activeNav === 'regions' && <RegionsView />}
-        {activeNav === 'accounting' && <AccountingView />}
-        {activeNav === 'customer_map' && <CustomerMapView />}
-        {activeNav === 'finance_hub' && <FinanceHubView />}
-        {activeNav === 'operations_hub' && <OperationsHubView />}
-        {activeNav === 'workspace_hub' && <WorkspaceHubView />}
-        {activeNav === 'reports' && <ReportsView />}
-        {activeNav === 'admin' && <AdminView />}
-        {activeNav === 'audit_log' && <AuditLogView />}
-        {activeNav === 'alerts_center' && <AlertsCenterView />}
-        {activeNav === 'subscriptions' && <SubscriptionsView />}
-        {activeNav === 'sync_merge' && <SyncMergeView />}
-        {activeNav === 'settings' && <SettingsView />}
-      </Layout>
+      {deviceLayout === 'desktop' ? (
+        <Layout>
+          <DesktopRoutedViews />
+        </Layout>
+      ) : (
+        <MobileAppShell />
+      )}
     </>
   );
 }
@@ -698,31 +681,31 @@ class AppErrorBoundary extends React.Component<
       return (
         <div
           dir="rtl"
-          className="min-h-screen bg-[#c7dbf0] dark:bg-slate-950 flex items-center justify-center p-6 text-xs"
+          className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6 text-xs"
         >
-          <div className="max-w-md w-full bg-white dark:bg-slate-900 border-2 border-[#4d79a8] dark:border-slate-700 rounded-[4px] shadow-xl overflow-hidden">
-            <div className="px-4 py-2.5 bg-gradient-to-b from-[#d8e6f6] to-[#bcd2ec] dark:from-slate-800 dark:to-slate-900 border-b border-[#84a5cc] font-bold text-[#143760] dark:text-sky-200">
+          <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 font-bold text-slate-900 dark:text-slate-100 text-sm">
               تنبيه استعادة الواجهة — نظام الكحلاني
             </div>
             <div className="p-5 space-y-3">
               <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
                 حدث خطأ مؤقت أثناء عرض الشاشة. بياناتك المحاسبية محفوظة بأمان في قاعدة البيانات المحلية.
               </p>
-              <div className="p-2 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 font-mono text-[11px] break-all">
+              <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 font-mono text-[11px] break-all">
                 {this.state.message}
               </div>
               <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => this.setState({ hasError: false, message: '' })}
-                  className="erp-btn-save h-8 px-4 cursor-pointer"
+                  className="erp-btn-save h-9 px-4 cursor-pointer"
                 >
                   إعادة المحاولة
                 </button>
                 <button
                   type="button"
                   onClick={() => window.location.reload()}
-                  className="erp-btn h-8 px-4 cursor-pointer"
+                  className="erp-btn h-9 px-4 cursor-pointer"
                 >
                   تحديث التطبيق
                 </button>
@@ -734,6 +717,40 @@ class AppErrorBoundary extends React.Component<
     }
     return this.props.children;
   }
+}
+
+function DesktopRoutedViews() {
+  const { activeNav } = useStore();
+  return (
+    <>
+      {activeNav === 'dashboard' && <DashboardView />}
+      {activeNav === 'definitions' && <DefinitionsHubView />}
+      {activeNav === 'sales' && <InvoicesView invoiceType="sale" />}
+      {activeNav === 'purchases' && <InvoicesView invoiceType="purchase" />}
+      {activeNav === 'sales_return' && <InvoicesView invoiceType="sale_return" />}
+      {activeNav === 'purchases_return' && <InvoicesView invoiceType="purchase_return" />}
+      {activeNav === 'quotes' && <QuotesView />}
+      {activeNav === 'vouchers' && <VouchersView />}
+      {activeNav === 'warehouses' && <WarehousesHubView />}
+      {activeNav === 'transfers' && <TransfersView />}
+      {activeNav === 'warehouse_entries' && <WarehouseEntriesView />}
+      {activeNav === 'inventory' && <InventoryView />}
+      {activeNav === 'parties' && <PartiesView />}
+      {activeNav === 'regions' && <RegionsView />}
+      {activeNav === 'accounting' && <AccountingView />}
+      {activeNav === 'customer_map' && <CustomerMapView />}
+      {activeNav === 'finance_hub' && <FinanceHubView />}
+      {activeNav === 'operations_hub' && <OperationsHubView />}
+      {activeNav === 'workspace_hub' && <WorkspaceHubView />}
+      {activeNav === 'reports' && <ReportsView />}
+      {activeNav === 'admin' && <AdminView />}
+      {activeNav === 'audit_log' && <AuditLogView />}
+      {activeNav === 'alerts_center' && <AlertsCenterView />}
+      {activeNav === 'subscriptions' && <SubscriptionsView />}
+      {activeNav === 'sync_merge' && <SyncMergeView />}
+      {activeNav === 'settings' && <SettingsView />}
+    </>
+  );
 }
 
 export default function App() {

@@ -328,6 +328,42 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        // دعم احتياطي لتنزيلات الملفات (blob: / data:) داخل WebView عبر جسر saveBase64File
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            try {
+                String safeMime = (mimetype != null && !mimetype.trim().isEmpty()) ? mimetype : "application/octet-stream";
+                String guessName = android.webkit.URLUtil.guessFileName(url, contentDisposition, safeMime);
+                if (url != null && url.startsWith("data:")) {
+                    int commaIdx = url.indexOf(',');
+                    if (commaIdx > 0) {
+                        String meta = url.substring(5, commaIdx);
+                        String payload = url.substring(commaIdx + 1);
+                        if (meta.contains(";base64")) {
+                            byte[] bytes = android.util.Base64.decode(payload, android.util.Base64.DEFAULT);
+                            writeBytesToDownloads(guessName, bytes, safeMime);
+                            Toast.makeText(MainActivity.this, "تم الحفظ في التنزيلات/AlKahlani/" + guessName, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                    }
+                }
+                if (url != null && url.startsWith("blob:")) {
+                    String safeUrlJs = url.replace("\\", "\\\\").replace("'", "\\'");
+                    String safeNameJs = guessName.replace("\\", "\\\\").replace("'", "\\'");
+                    String safeMimeJs = safeMime.replace("\\", "\\\\").replace("'", "\\'");
+                    webView.evaluateJavascript(
+                            "(function(){fetch('" + safeUrlJs + "').then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onloadend=function(){var res=String(fr.result||'');var idx=res.indexOf(',');if(idx>0&&window.AlKahlaniAndroid&&window.AlKahlaniAndroid.saveBase64File){window.AlKahlaniAndroid.saveBase64File('" + safeNameJs + "',res.slice(idx+1),'" + safeMimeJs + "');}};fr.readAsDataURL(b);}).catch(function(e){console.error(e);});})()",
+                            null
+                    );
+                    return;
+                }
+                if (url != null) {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                }
+            } catch (Exception e) {
+                Toast.makeText(MainActivity.this, "تعذّر تنزيل الملف: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(
@@ -998,6 +1034,11 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void printPage(String jobName) {
+            printPageWithOptions(jobName, "a4", "portrait");
+        }
+
+        @JavascriptInterface
+        public void printPageWithOptions(String jobName, String paperSize, String orientation) {
             runOnUiThread(() -> {
                 try {
                     PrintManager pm = (PrintManager) getSystemService(Context.PRINT_SERVICE);
@@ -1008,9 +1049,29 @@ public class MainActivity extends AppCompatActivity {
                     String title = (jobName != null && !jobName.trim().isEmpty())
                             ? jobName.trim()
                             : "Al-Kahlani-Document";
+                    String size = paperSize == null ? "a4" : paperSize.trim().toLowerCase();
+                    boolean isLandscape = "landscape".equalsIgnoreCase(orientation);
+
+                    PrintAttributes.MediaSize mediaSize;
+                    if ("a5".equals(size)) {
+                        mediaSize = isLandscape
+                                ? PrintAttributes.MediaSize.ISO_A5.asLandscape()
+                                : PrintAttributes.MediaSize.ISO_A5;
+                    } else if ("thermal80".equals(size)) {
+                        mediaSize = new PrintAttributes.MediaSize("THERMAL_80MM", "Thermal 80mm", 3150, 11811);
+                    } else if ("thermal58".equals(size)) {
+                        mediaSize = new PrintAttributes.MediaSize("THERMAL_58MM", "Thermal 58mm", 2283, 11811);
+                    } else if ("a4_half_top".equals(size) || "a4_duplicate".equals(size)) {
+                        mediaSize = PrintAttributes.MediaSize.ISO_A4;
+                    } else {
+                        mediaSize = isLandscape
+                                ? PrintAttributes.MediaSize.ISO_A4.asLandscape()
+                                : PrintAttributes.MediaSize.ISO_A4;
+                    }
+
                     PrintDocumentAdapter adapter = webView.createPrintDocumentAdapter(title);
                     PrintAttributes attributes = new PrintAttributes.Builder()
-                            .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                            .setMediaSize(mediaSize)
                             .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
                             .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
                             .build();

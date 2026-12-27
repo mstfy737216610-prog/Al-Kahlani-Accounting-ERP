@@ -38,10 +38,12 @@ import {
   buildPaymentReceiptMessage,
   buildSmsUrl,
   buildWhatsAppUrl,
+  formatTemplateMessage,
   getBranchPrintHeader,
   getResolvedMessaging,
 } from '../utils/erpHelpers';
 import { isGroupAccount, resolveAccount } from '../utils/journalEngine';
+import { filterCashboxesForUser, resolveDefaultCashboxId } from '../utils/rbacNumbering';
 import { AutocompleteSelect, type AutocompleteOption } from './ui/AutocompleteSelect';
 import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
@@ -148,9 +150,14 @@ export function VouchersView() {
 
   const symbol = state.settings.currencySymbol;
 
+  const workingBranch = state.branches.find((b) => b.id === workingBranchId) || null;
   const branchCashboxes = useMemo(
-    () => state.cashboxes.filter((cb) => cb.branchId === workingBranchId),
-    [state.cashboxes, workingBranchId]
+    () =>
+      filterCashboxesForUser(
+        state.cashboxes.filter((cb) => cb.branchId === workingBranchId),
+        currentUser
+      ),
+    [state.cashboxes, workingBranchId, currentUser]
   );
   const branchCustomers = useMemo(
     () =>
@@ -182,10 +189,9 @@ export function VouchersView() {
   }, [state.accounts, workingBranchId, currentUser]);
 
   useEffect(() => {
-    const primary = branchCashboxes.find((c) => c.isPrimary) ?? branchCashboxes[0];
-    setCashboxId(primary?.id ?? '');
+    setCashboxId(resolveDefaultCashboxId(state.cashboxes, workingBranch, currentUser));
     setPartyId('');
-  }, [workingBranchId, branchCashboxes.length]);
+  }, [workingBranchId, branchCashboxes.length, currentUser?.id, currentUser?.defaultCashboxId, workingBranch?.defaultCashboxId]);
 
   // Suggest matching leaf Chart of Accounts entry dynamically when voucher type changes
   useEffect(() => {
@@ -214,6 +220,31 @@ export function VouchersView() {
       setAccountId(bank.accountId);
     }
   }, [type, availableAccounts]);
+
+  // Keep counterpart account accurately synchronized with the selected customer/supplier sub-account
+  useEffect(() => {
+    if (manualAccountOverride) return;
+    if ((type === 'receipt_customer' || type === 'payment_customer') && partyId) {
+      const cust = branchCustomers.find((c) => c.id === partyId);
+      if (cust?.accountId && state.accounts.some((a) => a.id === cust.accountId)) {
+        setAccountId(cust.accountId);
+        return;
+      }
+      const ar = resolveAccount(availableAccounts, ['acc-102'], 'asset', '1103', 'ذمم العملاء');
+      setAccountId(ar.accountId);
+    } else if (type === 'payment_supplier' && partyId) {
+      const sup = branchSuppliers.find((s) => s.id === partyId);
+      const linkedSupAcc = sup
+        ? state.accounts.find((a) => (a as { linkedSupplierId?: string }).linkedSupplierId === sup.id)
+        : undefined;
+      if (linkedSupAcc) {
+        setAccountId(linkedSupAcc.id);
+        return;
+      }
+      const ap = resolveAccount(availableAccounts, ['acc-201'], 'liability', '2101', 'ذمم الموردين');
+      setAccountId(ap.accountId);
+    }
+  }, [partyId, type, manualAccountOverride, branchCustomers, branchSuppliers, availableAccounts, state.accounts]);
 
   const expenseCategories = useMemo(
     () => getResolvedExpenseCategories(state.settings).filter((c) => c.isActive),
@@ -389,6 +420,40 @@ export function VouchersView() {
             });
             pushToast('success', `تم تجهيز وتسجيل رسالة تأكيد الاستلام المباشرة للعميل "${cus.name}".`);
           }
+        }
+      } else if ((type === 'payment_supplier' || type === 'payment_customer') && partyId) {
+        const party =
+          type === 'payment_supplier'
+            ? branchSuppliers.find((s) => s.id === partyId)
+            : branchCustomers.find((c) => c.id === partyId);
+        if (party) {
+          const remaining =
+            type === 'payment_supplier'
+              ? Math.round((party.balance - numAmount) * 100) / 100
+              : Math.round((party.balance + numAmount) * 100) / 100;
+          const br = state.branches.find((b) => b.id === res.voucher!.branchId);
+          const msgSettings = getResolvedMessaging(state.settings);
+          const paymentTpl =
+            msgSettings.paymentTemplate ||
+            'تم صرف مبلغ {amount} لصالح {customer} بموجب سند الصرف رقم {docNo} بتاريخ {date}. الرصيد المتبقي: {balance}. ({company})';
+          const text = formatTemplateMessage(paymentTpl, {
+            customer: party.name,
+            amount: formatMoney(numAmount, symbol),
+            balance: formatMoney(remaining, symbol),
+            docNo: res.voucher.voucherNumber,
+            date: res.voucher.date,
+            company: br?.name || state.settings.companyName,
+            phone: br?.phone || state.settings.phone,
+            notes: notes.trim(),
+          });
+          setInstantMsg({
+            customerId: party.id,
+            customerName: party.name,
+            phone: party.phone || '',
+            text,
+            docNo: res.voucher.voucherNumber,
+            remaining,
+          });
         }
       } else {
         setInstantMsg(null);
@@ -632,6 +697,65 @@ export function VouchersView() {
           </div>
         </div>
 
+        {instantMsg && (
+          <div
+            data-testid="voucher-instant-msg-strip"
+            className="bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="font-bold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                <Send className="w-3.5 h-3.5 shrink-0" />
+                <span>جاهز لإرسال إشعار السند ({instantMsg.docNo}) إلى {instantMsg.customerName}</span>
+              </div>
+              <div className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90 mt-0.5 line-clamp-2">
+                {instantMsg.text}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {instantMsg.phone && (
+                <>
+                  <a
+                    href={buildWhatsAppUrl(instantMsg.phone, instantMsg.text)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="erp-btn h-7 px-2.5 text-[11px] font-bold bg-emerald-600 text-white border-emerald-700 inline-flex items-center gap-1"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>واتساب</span>
+                  </a>
+                  <a
+                    href={buildSmsUrl(instantMsg.phone, instantMsg.text)}
+                    className="erp-btn h-7 px-2.5 text-[11px] font-bold inline-flex items-center gap-1"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>SMS</span>
+                  </a>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(instantMsg.text).catch(() => {});
+                  pushToast('success', 'تم نسخ نص الرسالة.');
+                }}
+                className="erp-btn h-7 px-2 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                title="نسخ نص الرسالة"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>نسخ</span>
+              </button>
+              <button
+                type="button"
+                aria-label="إغلاق شريط الرسالة"
+                onClick={() => setInstantMsg(null)}
+                className="erp-btn h-7 w-7 p-0 inline-flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {viewMode === 'form' ? (
           <form onSubmit={handleSubmit} className="space-y-2.5">
             {/* Scrollable Voucher Type Pill Strip */}
@@ -678,7 +802,7 @@ export function VouchersView() {
                   بيانات السند — {getVoucherTypeLabel(type)}
                 </h2>
                 <span
-                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${
                     direction === 'in'
                       ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
                       : 'bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
@@ -861,7 +985,7 @@ export function VouchersView() {
                         <button
                           type="button"
                           onClick={() => setManualAccountOverride(true)}
-                          className="text-[10px] font-bold text-brand-600 dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
+                          className="text-[11px] font-bold text-brand-600 dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
                         >
                           تغيير
                         </button>
@@ -872,10 +996,33 @@ export function VouchersView() {
                       id="voucher-account"
                       label=""
                       placeholder="ابحث باسم أو رمز الحساب..."
-                      options={availableAccounts.map((acc) => ({
-                        id: acc.id,
-                        label: `${acc.code} — ${acc.name}`,
-                      }))}
+                      options={[...availableAccounts]
+                        .sort((a, b) => {
+                          const preferredCat =
+                            type === 'receipt_customer' || type === 'payment_customer' || type === 'bank_deposit' || type === 'bank_withdrawal'
+                              ? 'asset'
+                              : type === 'payment_supplier'
+                                ? 'liability'
+                                : 'expense';
+                          const aMatch = a.category === preferredCat ? 0 : 1;
+                          const bMatch = b.category === preferredCat ? 0 : 1;
+                          if (aMatch !== bMatch) return aMatch - bMatch;
+                          return (a.code || '').localeCompare(b.code || '');
+                        })
+                        .map((acc) => {
+                          const preferredCat =
+                            type === 'receipt_customer' || type === 'payment_customer' || type === 'bank_deposit' || type === 'bank_withdrawal'
+                              ? 'asset'
+                              : type === 'payment_supplier'
+                                ? 'liability'
+                                : 'expense';
+                          return {
+                            id: acc.id,
+                            label: `${acc.code} — ${acc.name}`,
+                            sublabel: acc.category === preferredCat ? 'مناسب لنوع السند' : 'حساب آخر',
+                            rightTone: acc.category === preferredCat ? 'success' : undefined,
+                          };
+                        })}
                       value={accountId}
                       onChange={setAccountId}
                     />
@@ -1146,7 +1293,7 @@ export function VouchersView() {
                           <td className="py-1.5 px-3 whitespace-nowrap">{getVoucherTypeLabel(v.type)}</td>
                           <td className="py-1.5 px-3">
                             {v.expenseCategoryName && v.type === 'general_expense' && (
-                              <span className="inline-block px-1.5 py-0.5 ml-1.5 rounded bg-rose-100 dark:bg-rose-950/50 text-rose-800 dark:text-rose-300 text-[10px] font-bold">
+                              <span className="inline-block px-1.5 py-0.5 ml-1.5 rounded bg-rose-100 dark:bg-rose-950/50 text-rose-800 dark:text-rose-300 text-[11px] font-bold">
                                 {v.expenseCategoryName}
                               </span>
                             )}
@@ -1313,7 +1460,7 @@ export function VouchersView() {
                         <td className="py-1.5 px-3 font-mono font-semibold">
                           <span>{v.voucherNumber}</span>
                           {v.version && v.version > 1 && (
-                            <span className="mr-1 px-1 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">
+                            <span className="mr-1 px-1 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-bold">
                               عُدّل
                             </span>
                           )}
@@ -1338,11 +1485,11 @@ export function VouchersView() {
                         </td>
                         <td className="py-1.5 px-3 text-center whitespace-nowrap">
                           {isPendingSync ? (
-                            <span className="inline-block px-1.5 py-0.5 rounded-[2px] text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                            <span className="inline-block px-1.5 py-0.5 rounded-[2px] text-[11px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
                               بانتظار الرفع
                             </span>
                           ) : (
-                            <span className="inline-block px-1.5 py-0.5 rounded-[2px] text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                            <span className="inline-block px-1.5 py-0.5 rounded-[2px] text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
                               متزامن
                             </span>
                           )}
@@ -1411,6 +1558,14 @@ export function VouchersView() {
           previewVoucher.type === 'receipt_customer' && previewVoucher.partyId
             ? state.customers.find((c) => c.id === previewVoucher.partyId)
             : undefined;
+        const activePaymentParty =
+          (previewVoucher.type === 'payment_supplier' || previewVoucher.type === 'payment_customer') &&
+          previewVoucher.partyId
+            ? previewVoucher.type === 'payment_supplier'
+              ? state.suppliers.find((s) => s.id === previewVoucher.partyId)
+              : state.customers.find((c) => c.id === previewVoucher.partyId)
+            : undefined;
+        const resolvedMsgCfg = getResolvedMessaging(state.settings);
         const msgBox =
           instantMsg && instantMsg.docNo === previewVoucher.voucherNumber
             ? instantMsg
@@ -1431,14 +1586,34 @@ export function VouchersView() {
                     branchName: vBranch?.name,
                     branchPhone: vBranch?.phone || state.settings.phone,
                     symbol,
-                    customTemplate: getResolvedMessaging(state.settings).receiptTemplate,
-                    useCustomTemplate: getResolvedMessaging(state.settings).useCustomTemplates,
-                    blocks:
-                      getResolvedMessaging(state.settings).receiptBlocks ||
-                      getResolvedMessaging(state.settings).blocks,
+                    customTemplate: resolvedMsgCfg.receiptTemplate,
+                    useCustomTemplate: resolvedMsgCfg.useCustomTemplates,
+                    blocks: resolvedMsgCfg.receiptBlocks || resolvedMsgCfg.blocks,
                   }),
                 }
-              : null;
+              : activePaymentParty
+                ? {
+                    customerId: activePaymentParty.id,
+                    customerName: activePaymentParty.name,
+                    phone: activePaymentParty.phone || '',
+                    remaining: activePaymentParty.balance,
+                    docNo: previewVoucher.voucherNumber,
+                    text: formatTemplateMessage(
+                      resolvedMsgCfg.paymentTemplate ||
+                        'تم صرف مبلغ {amount} لصالح {customer} بموجب سند الصرف رقم {docNo} بتاريخ {date}. الرصيد المتبقي: {balance}. ({company})',
+                      {
+                        customer: activePaymentParty.name,
+                        amount: formatMoney(previewVoucher.amount, symbol),
+                        balance: formatMoney(activePaymentParty.balance, symbol),
+                        docNo: previewVoucher.voucherNumber,
+                        date: previewVoucher.date,
+                        company: vBranch?.name || state.settings.companyName,
+                        phone: vBranch?.phone || state.settings.phone,
+                        notes: previewVoucher.notes || '',
+                      }
+                    ),
+                  }
+                : null;
 
         return (
           <PrintPreviewModal
@@ -1447,6 +1622,9 @@ export function VouchersView() {
             title={`${getVoucherTypeLabel(previewVoucher.type)} — ${previewVoucher.voucherNumber}`}
             filename={`voucher-${previewVoucher.voucherNumber}.html`}
             header={header}
+            headerFields={state.settings.printHeaderFields}
+            defaultPaper={state.settings.defaultPrintPaper || 'a4'}
+            defaultFontScale={state.settings.printFontScale || 'md'}
             showLogo={state.settings.showLogoOnInvoice !== false}
           >
             <div className="space-y-4">
@@ -1464,20 +1642,20 @@ export function VouchersView() {
                     {previewVoucher.voucherNumber}
                   </div>
                   {previewVoucher.reference && (
-                    <div className="text-[10px] text-slate-500">مرجع: {previewVoucher.reference}</div>
+                    <div className="text-[11px] text-slate-500">مرجع: {previewVoucher.reference}</div>
                   )}
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3 py-2 border-y border-slate-200">
                 <div>
-                  <div className="text-[10px] text-slate-500">المبلغ</div>
+                  <div className="text-[11px] text-slate-500">المبلغ</div>
                   <div className="text-lg font-bold num text-brand-800 mt-0.5">
                     {formatMoney(previewVoucher.amount, symbol)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-slate-500">الصندوق</div>
+                  <div className="text-[11px] text-slate-500">الصندوق</div>
                   <div className="font-semibold text-slate-900 mt-0.5">
                     {state.cashboxes.find((c) => c.id === previewVoucher.cashboxId)?.name || '—'}
                   </div>
@@ -1541,7 +1719,7 @@ export function VouchersView() {
                         setCopiedMsg(true);
                         setTimeout(() => setCopiedMsg(false), 1600);
                       }}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-emerald-300 text-[10px] font-semibold text-emerald-800 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-emerald-300 text-[11px] font-semibold text-emerald-800 cursor-pointer"
                     >
                       {copiedMsg ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                       <span>{copiedMsg ? 'تم النسخ' : 'نسخ النص'}</span>
@@ -1588,7 +1766,7 @@ export function VouchersView() {
                       <span>إرسال SMS</span>
                     </a>
                     {!msgBox.phone && (
-                      <span className="text-[10px] text-amber-700">
+                      <span className="text-[11px] text-amber-700">
                         (لا يوجد رقم هاتف محفوظ للعميل)
                       </span>
                     )}

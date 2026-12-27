@@ -25,6 +25,7 @@ export type NavSection =
   | 'alerts_center'
   | 'sync_merge'
   | 'subscriptions'
+  | 'definitions'
   | 'settings';
 
 export interface DeepLinkTarget {
@@ -89,6 +90,10 @@ export interface Branch {
   workSchedule?: WorkScheduleConfig;
   /** سقف الصرف اليومي للمصروفات العامة للفرع (null/undefined = بدون سقف) */
   dailyExpenseLimit?: number | null;
+  /** الصندوق الافتراضي للفرع في الفواتير والسندات */
+  defaultCashboxId?: string;
+  /** المخزن الافتراضي للفرع في الفواتير والتوريدات */
+  defaultWarehouseId?: string;
   userId?: string;
   syncFlag?: SyncFlag;
   createdAt: string;
@@ -209,6 +214,11 @@ export interface UserAccount {
   allowedCustomerGroupIds?: string[];
   allowedRegionIds?: string[];
   allowedAccountIds?: string[];
+  /** ربط المستخدم بمخازن وصناديق محددة داخل الفروع */
+  allowedWarehouseIds?: string[];
+  allowedCashboxIds?: string[];
+  defaultWarehouseId?: string;
+  defaultCashboxId?: string;
   syncFlag?: SyncFlag;
   createdAt: string;
   updatedAt?: string;
@@ -558,6 +568,9 @@ export interface StockTransfer {
   itemType: ItemType;
   costPrice: number;
   sellPrice: number;
+  transferPrice?: number;
+  totalValue?: number;
+  currency?: string;
   quantity: number;
   status: TransferStatus;
   notes?: string;
@@ -627,17 +640,30 @@ export interface WarehouseEntry {
 
 export interface CustomerTransfer {
   id: string;
+  globalId?: string;
+  userId?: string;
+  branchId?: string;
   transferNumber: string;
   date: string;
   customerId: string;
   customerName: string;
   fromBranchId: string;
   toBranchId: string;
+  toRegionId?: string;
+  toGroupId?: string;
   transferredBalance: number;
+  currency?: string;
+  status?: TransferStatus;
   notes?: string;
   createdByUserId: string;
   createdByName: string;
+  receivedByUserId?: string;
+  receivedByName?: string;
+  receivedAt?: string;
+  syncFlag?: SyncFlag;
   createdAt: string;
+  updatedAt?: string;
+  lastSyncTime?: number;
 }
 
 export type AccountCategory = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
@@ -676,6 +702,12 @@ export interface Cashbox {
   lastClosedMonth?: string | null; // YYYY-MM
   closingNotes?: string;
   isPrimary: boolean;
+  /** نوع الصندوق: نقدي / بنكي / محفظة إلكترونية */
+  kind?: 'cash' | 'bank' | 'wallet';
+  /** عملة الصندوق (مثال: YER / SAR / USD) */
+  currency?: string;
+  /** معرّفات المستخدمين المرتبطين بالصندوق (عند تركها فارغة يتاح لمستخدمي الفرع) */
+  assignedUserIds?: string[];
   syncFlag?: SyncFlag;
   createdAt?: string;
   updatedAt?: string;
@@ -705,7 +737,7 @@ export type AuditAction =
   | 'subscription';
 
 export type SubscriptionPlan = 'annual' | 'semi_annual' | 'monthly' | 'trial';
-export type SubscriptionStatus = 'active' | 'suspended' | 'expired';
+export type SubscriptionStatus = 'active' | 'trial' | 'pending' | 'suspended' | 'expired';
 
 export interface ClientSubscription {
   id: string;
@@ -1036,6 +1068,8 @@ export interface SmartNumberingConfig {
   groupCodePad: number;
   includeBranchInGroupCode: boolean;
   useShortBranchSegment: boolean;
+  /** Unified sequence across all branches while stamping each document with its branch code. */
+  globalSequenceAcrossBranches?: boolean;
   customer: DocNumberingRule;
   supplier: DocNumberingRule;
   sale: DocNumberingRule;
@@ -1198,7 +1232,7 @@ export interface AppSettings {
   /** الطباعة التلقائية مباشرة بعد حفظ الفاتورة */
   autoPrintAfterSave?: boolean;
   /** مقاس ورق الطباعة الافتراضي للفواتير والسندات */
-  defaultPrintPaper?: 'a4' | 'a5' | 'thermal80' | 'thermal58';
+  defaultPrintPaper?: 'a4' | 'a4_half_top' | 'a4_duplicate' | 'a5' | 'thermal80' | 'thermal58';
   /** حجم خط الطباعة */
   printFontScale?: 'sm' | 'md' | 'lg';
   /** إظهار شعار الشركة في شاشات العمل اليومية (الافتراضي: false — يظهر في الطباعة وPDF فقط) */
@@ -1223,6 +1257,48 @@ export interface AppSettings {
   trialStartIso?: string;
   /** تصريح مزامنة سحابية مؤقت صادر من المطور ومرتبط بمعرّف الجهاز */
   cloudSyncGrant?: CloudSyncGrant;
+  /** تأكيد السحابة لتفعيل المزامنة لهذا المشترك بعد تفعيل المطور على Supabase */
+  serverSubscriptionConfirmedAt?: string;
+  /** إعادة استخدام أرقام المستندات المحذوفة غير المطبوعة/المتزامنة (افتراضي: false للأمان المحاسبي) */
+  reuseDeletedDocNumbers?: boolean;
+  /** إعادة ترقيم الفواتير والسندات المحلية غير المتزامنة تسلسلياً تلقائياً عند الحذف */
+  autoRenumberOnDelete?: boolean;
+  /** عرض جميع أسماء الأصناف الموحدة في كل الفروع مع إخفاء كميات الفروع الأخرى */
+  showGlobalItemCatalogInBranches?: boolean;
+  /** أزرار الاختصارات المخصصة التي يضيفها المستخدم على الشاشة الرئيسية */
+  customDashboardButtons?: CustomDashboardButton[];
+  /** تثبيت وترتيب الأقسام والتبويبات في الواجهة الرئيسية حسب صلاحيات كل مستخدم */
+  userDashboardLayouts?: Record<string, UserDashboardLayout>;
+  /** الترتيب الافتراضي للأقسام المثبّتة لكل دور وظيفي */
+  defaultRoleDashboardLayouts?: Partial<Record<UserRole, UserDashboardLayout>>;
+  /** حقول ترويسة الطباعة المرئية */
+  printHeaderFields?: {
+    showCompanyName?: boolean;
+    showCompanyNameEn?: boolean;
+    showBranchName?: boolean;
+    showSubtitle?: boolean;
+    showPhones?: boolean;
+    showAddress?: boolean;
+    showEmail?: boolean;
+    showTaxNumber?: boolean;
+    showFooterNote?: boolean;
+  };
+  /** وضع الذاكرة: خفيف لهاتف المشترك (<200MB) أو كامل لهاتف المطور */
+  memoryMode?: 'subscriber_light' | 'developer_full';
+}
+
+export interface CustomDashboardButton {
+  id: string;
+  label: string;
+  nav: NavSection;
+  tab?: string;
+  color?: 'navy' | 'emerald' | 'blue' | 'amber' | 'rose' | 'slate';
+}
+
+export interface UserDashboardLayout {
+  pinnedSections: NavSection[];
+  customButtons?: CustomDashboardButton[];
+  updatedAt?: string;
 }
 
 export type ThemeColorPreset = 'navy' | 'emerald' | 'royal' | 'crimson' | 'teal' | 'gold';
@@ -1334,7 +1410,9 @@ export type AlertActionCategory =
   | 'expiry'
   | 'stock_shortage'
   | 'sync_health'
-  | 'audit_tamper';
+  | 'audit_tamper'
+  | 'below_cost_sale'
+  | 'balance_sheet_imbalance';
 
 export type AlertActionStatus =
   | 'open'
@@ -1921,6 +1999,7 @@ export interface CashTransfer {
   fromCashboxId: string;
   toCashboxId: string;
   amount: number;
+  currency?: string;
   status: TransferStatus;
   notes?: string;
   createdByUserId: string;

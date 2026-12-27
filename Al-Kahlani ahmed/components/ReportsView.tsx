@@ -1,5 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowUpLeft, CalendarClock, Columns3, Download, Eye, Lock, MapPin, MessageCircle, Phone, Printer, X } from 'lucide-react';
+import {
+  ArrowUpLeft,
+  BarChart3,
+  CalendarClock,
+  Columns3,
+  Download,
+  Eye,
+  FileSpreadsheet,
+  Landmark,
+  Lock,
+  MapPin,
+  MessageCircle,
+  Phone,
+  Printer,
+  Scale,
+  TrendingUp,
+  Users,
+  X,
+} from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { CustomerFollowUpModal } from './CustomerFollowUpModal';
 import {
@@ -108,7 +126,7 @@ const REPORT_LIST: Array<{ id: ReportKey; label: string; category: ReportCategor
 
 export function ReportsView() {
   const { state, currentUser, activeBranchId, todayIso, deepLink, clearDeepLink, jumpToRecord } = useStore();
-  const [report, setReport] = useState<ReportKey>('customer_statement');
+  const [report, setReport] = useState<ReportKey>('daily_movement');
   const [reportCategory, setReportCategory] = useState<ReportCategory>('all');
   const [reportDepth, setReportDepth] = useState<'detailed' | 'summary' | 'items'>('detailed');
   const [includeCashInvoices, setIncludeCashInvoices] = useState<boolean>(false);
@@ -116,7 +134,7 @@ export function ReportsView() {
   const [dmOpType, setDmOpType] = useState<string>('all');
   const [dmCurrency, setDmCurrency] = useState<string>('all');
   const [dmUser, setDmUser] = useState<string>('all');
-  const [fromDate, setFromDate] = useState('2026-01-01');
+  const [fromDate, setFromDate] = useState(todayIso);
 
   useEffect(() => {
     if (reportDepth === 'items' && report !== 'customer_statement' && report !== 'supplier_statement') {
@@ -215,11 +233,19 @@ export function ReportsView() {
     ],
     []
   );
-  const [reportPrintPrefs, setReportPrintPrefs] = useState<ReportPrintPrefs>(() => ({
-    ...loadReportPrintPrefs(report, defaultReportColumns),
-    paper: state.settings.defaultPrintPaper || loadReportPrintPrefs(report, defaultReportColumns).paper,
-    fontScale: state.settings.printFontScale || loadReportPrintPrefs(report, defaultReportColumns).fontScale,
-  }));
+  const [reportPrintPrefs, setReportPrintPrefs] = useState<ReportPrintPrefs>(() => {
+    const loaded = loadReportPrintPrefs(report, defaultReportColumns);
+    const defaultPaper = state.settings.defaultPrintPaper;
+    const normalizedPaper =
+      defaultPaper === 'a4_half_top' || defaultPaper === 'a4_duplicate'
+        ? 'a4'
+        : defaultPaper || loaded.paper;
+    return {
+      ...loaded,
+      paper: normalizedPaper,
+      fontScale: state.settings.printFontScale || loaded.fontScale,
+    };
+  });
   useEffect(() => {
     const loaded = loadReportPrintPrefs(report, defaultReportColumns);
     setReportPrintPrefs(loaded);
@@ -1555,6 +1581,70 @@ export function ReportsView() {
 
   return (
     <div className="space-y-4">
+      {/* High-Contrast Financial Statements & Key Reports Quick Launcher */}
+      <div
+        data-testid="financial-statements-quick-bar"
+        className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 no-print"
+      >
+        {(
+          [
+            { id: 'daily_movement', label: 'حركة اليوم', sub: 'ملخص الصناديق والعمليات', icon: CalendarClock, accent: 'border-sky-600/50 bg-white dark:bg-slate-900 hover:border-sky-600 text-sky-900 dark:text-sky-200', iconBg: 'bg-sky-600 text-white' },
+            { id: 'trial_balance', label: 'ميزان المراجعة', sub: 'الأرصدة والحركة', icon: Scale, accent: 'border-brand-600/40 bg-white dark:bg-slate-900 hover:border-brand-600 text-brand-900 dark:text-sky-200', iconBg: 'bg-brand-600 text-white' },
+            { id: 'income_statement', label: 'قائمة الدخل', sub: 'الأرباح والخسائر', icon: TrendingUp, accent: 'border-emerald-600/40 bg-white dark:bg-slate-900 hover:border-emerald-600 text-emerald-900 dark:text-emerald-200', iconBg: 'bg-emerald-600 text-white' },
+            { id: 'balance_sheet', label: 'الميزانية العمومية', sub: 'المركز المالي', icon: Landmark, accent: 'border-indigo-600/40 bg-white dark:bg-slate-900 hover:border-indigo-600 text-indigo-900 dark:text-indigo-200', iconBg: 'bg-indigo-600 text-white' },
+            { id: 'customer_statement', label: 'كشف حساب عميل', sub: 'حركة ورصيد تفصيلي', icon: Users, accent: 'border-sky-600/40 bg-white dark:bg-slate-900 hover:border-sky-600 text-sky-900 dark:text-sky-200', iconBg: 'bg-sky-600 text-white' },
+            { id: 'customer_aging', label: 'أعمار الديون', sub: 'المتأخرات والتحصيل', icon: BarChart3, accent: 'border-amber-600/40 bg-white dark:bg-slate-900 hover:border-amber-600 text-amber-900 dark:text-amber-200', iconBg: 'bg-amber-600 text-white' },
+            { id: 'inventory_valuation', label: 'تقييم المخزون', sub: 'الكميات والتكلفة', icon: FileSpreadsheet, accent: 'border-slate-500/40 bg-white dark:bg-slate-900 hover:border-slate-700 text-slate-900 dark:text-slate-100', iconBg: 'bg-slate-800 dark:bg-slate-700 text-white' },
+          ] as Array<{
+            id: ReportKey;
+            label: string;
+            sub: string;
+            icon: React.ComponentType<{ className?: string }>;
+            accent: string;
+            iconBg: string;
+          }>
+        ).map((item) => {
+          const Icon = item.icon;
+          const active = report === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`quick-report-${item.id}`}
+              onClick={() => {
+                setReportCategory('all');
+                setReport(item.id);
+              }}
+              className={`group rounded-xl border p-2.5 flex items-center gap-2.5 text-right transition-all cursor-pointer ${
+                active
+                  ? 'bg-slate-900 text-white border-slate-900 dark:bg-sky-600 dark:border-sky-500'
+                  : item.accent
+              }`}
+            >
+              <span
+                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                  active ? 'bg-white/15 text-white' : item.iconBg
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-display font-extrabold truncate leading-tight">
+                  {item.label}
+                </div>
+                <div
+                  className={`text-[10px] truncate mt-0.5 ${
+                    active ? 'text-white/80' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {item.sub}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Categorized + Searchable Report Selector */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-2 sm:p-3 space-y-1.5 sm:space-y-2 no-print">
         <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
@@ -1655,6 +1745,50 @@ export function ReportsView() {
           )}
           {report !== 'inventory_valuation' && report !== 'audit_log_report' && (
             <>
+              <div className="col-span-2 sm:col-span-1 flex flex-wrap items-center gap-1" data-testid="report-date-presets">
+                {(() => {
+                  const shiftDays = (iso: string, delta: number) => {
+                    const d = new Date(`${iso}T12:00:00Z`);
+                    d.setUTCDate(d.getUTCDate() + delta);
+                    return d.toISOString().slice(0, 10);
+                  };
+                  const yesterdayIso = shiftDays(todayIso, -1);
+                  const last7Iso = shiftDays(todayIso, -6);
+                  const monthStartIso = `${todayIso.slice(0, 7)}-01`;
+                  const prevMonthEnd = shiftDays(monthStartIso, -1);
+                  const prevMonthStart = `${prevMonthEnd.slice(0, 7)}-01`;
+                  const yearStartIso = `${todayIso.slice(0, 4)}-01-01`;
+                  const presets = [
+                    { id: 'today', label: 'اليوم', from: todayIso, to: todayIso },
+                    { id: 'yesterday', label: 'أمس', from: yesterdayIso, to: yesterdayIso },
+                    { id: 'week', label: 'آخر 7 أيام', from: last7Iso, to: todayIso },
+                    { id: 'month', label: 'هذا الشهر', from: monthStartIso, to: todayIso },
+                    { id: 'prev_month', label: 'الشهر الماضي', from: prevMonthStart, to: prevMonthEnd },
+                    { id: 'year', label: 'السنة', from: yearStartIso, to: todayIso },
+                  ];
+                  return presets.map((p) => {
+                    const active = fromDate === p.from && toDate === p.to;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        data-testid={`report-preset-${p.id}`}
+                        onClick={() => {
+                          setFromDate(p.from);
+                          setToDate(p.to);
+                        }}
+                        className={`h-8 px-2 text-[10.5px] font-bold rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-[#0c2747] text-white border-[#0c2747] dark:bg-sky-600 dark:border-sky-500'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  });
+                })()}
+              </div>
               <div className="col-span-1">
                 <label className="block text-[10px] sm:text-[11px] text-slate-500 mb-0.5">من تاريخ</label>
                 <input
@@ -2713,6 +2847,34 @@ export function ReportsView() {
               </div>
             </div>
 
+            {dailyMovementReport.totalsByCurrency.length > 1 && (
+              <div
+                data-testid="daily-movement-currency-breakdown"
+                className="flex flex-wrap gap-2 p-2.5 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/25 text-[11px]"
+              >
+                <span className="font-bold text-amber-900 dark:text-amber-200 w-full">
+                  إجماليات مفصولة حسب العملة (دون خلط):
+                </span>
+                {dailyMovementReport.totalsByCurrency.map((tc) => (
+                  <div
+                    key={tc.currency}
+                    className="px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-amber-800/60 flex items-center gap-2 num"
+                  >
+                    <span className="font-bold text-slate-800 dark:text-slate-100">{tc.currency}</span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      داخل: {tc.totalCashIn.toLocaleString('en-US')}
+                    </span>
+                    <span className="text-rose-700 dark:text-rose-400">
+                      خارج: {tc.totalCashOut.toLocaleString('en-US')}
+                    </span>
+                    <span className="font-bold text-brand-700 dark:text-brand-300">
+                      ختامي: {tc.closingBalance.toLocaleString('en-US')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* 1. Opening & Closing Balances per Cashbox & Currency */}
             <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
               <div className="px-3 py-1.5 bg-[#1b59a3] text-white font-bold text-[11.5px]">
@@ -2721,14 +2883,14 @@ export function ReportsView() {
               <div className="overflow-x-auto">
                 <table className="w-full text-[11px]">
                   <thead className="bg-slate-50 dark:bg-slate-900 text-slate-600">
-                    <tr>
-                      <th className="py-1.5 px-2 text-right">الصندوق</th>
-                      <th className="py-1.5 px-2 text-right">الفرع</th>
+                    <tr className="font-bold">
+                      <th className="py-1.5 px-2 text-right">اسم الصندوق</th>
+                      <th className="py-1.5 px-2 text-right">الفرع التابع له</th>
                       <th className="py-1.5 px-2 text-center">العملة</th>
-                      <th className="py-1.5 px-2 text-left">افتتاحي</th>
-                      <th className="py-1.5 px-2 text-left">داخل</th>
-                      <th className="py-1.5 px-2 text-left">خارج</th>
-                      <th className="py-1.5 px-2 text-left">ختامي</th>
+                      <th className="py-1.5 px-2 text-left">الرصيد الافتتاحي</th>
+                      <th className="py-1.5 px-2 text-left">إجمالي المقبوضات (وارد)</th>
+                      <th className="py-1.5 px-2 text-left">إجمالي المدفوعات (صادر)</th>
+                      <th className="py-1.5 px-2 text-left">الرصيد الختامي</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -2739,13 +2901,24 @@ export function ReportsView() {
                         <td className="py-1.5 px-2 font-semibold">{cs.cashboxName}</td>
                         <td className="py-1.5 px-2">{cs.branchName}</td>
                         <td className="py-1.5 px-2 text-center font-mono">{cs.currency}</td>
-                        <td className="py-1.5 px-2 text-left font-mono">{formatMoney(cs.openingBalance, symbol)}</td>
-                        <td className="py-1.5 px-2 text-left font-mono text-emerald-700">{formatMoney(cs.totalIn, symbol)}</td>
-                        <td className="py-1.5 px-2 text-left font-mono text-rose-700">{formatMoney(cs.totalOut, symbol)}</td>
-                        <td className="py-1.5 px-2 text-left font-mono font-bold">{formatMoney(cs.closingBalance, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums">{formatMoney(cs.openingBalance, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums text-emerald-700">{formatMoney(cs.totalIn, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums text-rose-700">{formatMoney(cs.totalOut, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums font-bold">{formatMoney(cs.closingBalance, symbol)}</td>
                       </tr>
                     ))}
                   </tbody>
+                  {dailyMovementReport.cashboxSummaries.length > 0 && (
+                    <tfoot className="bg-slate-100 dark:bg-slate-800/80 border-t border-slate-300 dark:border-slate-700 font-bold">
+                      <tr>
+                        <td colSpan={3} className="py-1.5 px-2 text-right text-slate-800 dark:text-slate-100">الإجمالي العام ({dailyMovementReport.cashboxSummaries.length} صندوق)</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums">{formatMoney(dailyMovementReport.totals.openingBalance, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatMoney(dailyMovementReport.totals.totalCashIn, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums text-rose-700 dark:text-rose-400">{formatMoney(dailyMovementReport.totals.totalCashOut, symbol)}</td>
+                        <td className="py-1.5 px-2 text-left font-mono tabular-nums text-[#0c2747] dark:text-sky-200">{formatMoney(dailyMovementReport.totals.closingBalance, symbol)}</td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
             </div>
@@ -2760,16 +2933,26 @@ export function ReportsView() {
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-[11px]">
+                      <thead className="bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-900 dark:text-emerald-200 border-b border-emerald-200/70 dark:border-emerald-900/60">
+                        <tr>
+                          <th className="py-1.5 px-2 text-right font-bold">التاريخ</th>
+                          <th className="py-1.5 px-2 text-right font-bold">رقم المستند</th>
+                          <th className="py-1.5 px-2 text-right font-bold">نوع العملية</th>
+                          <th className="py-1.5 px-2 text-right font-bold">العميل / البيان والفرع</th>
+                          <th className="py-1.5 px-2 text-left font-bold">المبلغ المقبوض</th>
+                          <th className="py-1.5 px-2 text-center font-bold no-print">التفاصيل</th>
+                        </tr>
+                      </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {filteredInflows.length === 0 ? (
-                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد مقبوضات نقدية في الفترة.</td></tr>
+                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد مقبوضات نقدية في الفترة ({fromDate} ← {toDate}).</td></tr>
                         ) : filteredInflows.map((r) => (
                           <tr key={r.id} className="hover:bg-emerald-50/50 dark:hover:bg-emerald-950/20">
                             <td className="py-1.5 px-2 font-mono whitespace-nowrap">{r.date}</td>
                             <td className="py-1.5 px-2 font-mono font-semibold text-brand-700 dark:text-emerald-400 whitespace-nowrap">{r.docNumber}</td>
                             <td className="py-1.5 px-2 font-semibold whitespace-nowrap">{r.label}</td>
                             <td className="py-1.5 px-2">{r.partyOrDetail} · <span className="text-slate-400">{r.branchName}</span></td>
-                            <td className="py-1.5 px-2 text-left font-mono font-bold text-emerald-700 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
+                            <td className="py-1.5 px-2 text-left font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
                             <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
                               <button
                                 type="button"
@@ -2791,20 +2974,30 @@ export function ReportsView() {
                 <div className="border border-rose-200 dark:border-rose-900 rounded-lg overflow-hidden">
                   <div className="px-3 py-1.5 bg-rose-50 dark:bg-rose-950/40 font-bold text-[11.5px] text-rose-900 dark:text-rose-200 flex items-center justify-between">
                     <span>3) المدفوعات والخارج ({filteredOutflows.length})</span>
-                    <span className="font-mono">{formatMoney(filteredTotalOut, symbol)}</span>
+                    <span className="font-mono tabular-nums">{formatMoney(filteredTotalOut, symbol)}</span>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-[11px]">
+                      <thead className="bg-rose-50/40 dark:bg-rose-950/20 text-rose-900 dark:text-rose-200 border-b border-rose-200/70 dark:border-rose-900/60">
+                        <tr>
+                          <th className="py-1.5 px-2 text-right font-bold">التاريخ</th>
+                          <th className="py-1.5 px-2 text-right font-bold">رقم المستند</th>
+                          <th className="py-1.5 px-2 text-right font-bold">نوع العملية</th>
+                          <th className="py-1.5 px-2 text-right font-bold">المورد / المستفيد والفرع</th>
+                          <th className="py-1.5 px-2 text-left font-bold">المبلغ المدفوع</th>
+                          <th className="py-1.5 px-2 text-center font-bold no-print">التفاصيل</th>
+                        </tr>
+                      </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {filteredOutflows.length === 0 ? (
-                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد مدفوعات نقدية في الفترة.</td></tr>
+                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد مدفوعات نقدية في الفترة ({fromDate} ← {toDate}).</td></tr>
                         ) : filteredOutflows.map((r) => (
                           <tr key={r.id} className="hover:bg-rose-50/50 dark:hover:bg-rose-950/20">
                             <td className="py-1.5 px-2 font-mono whitespace-nowrap">{r.date}</td>
                             <td className="py-1.5 px-2 font-mono font-semibold text-brand-700 dark:text-emerald-400 whitespace-nowrap">{r.docNumber}</td>
                             <td className="py-1.5 px-2 font-semibold whitespace-nowrap">{r.label}</td>
                             <td className="py-1.5 px-2">{r.partyOrDetail} · <span className="text-slate-400">{r.branchName}</span></td>
-                            <td className="py-1.5 px-2 text-left font-mono font-bold text-rose-700 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
+                            <td className="py-1.5 px-2 text-left font-mono tabular-nums font-bold text-rose-700 whitespace-nowrap">{formatMoney(r.amount, symbol)}</td>
                             <td className="py-1.5 px-2 text-center no-print whitespace-nowrap">
                               <button
                                 type="button"
@@ -2826,15 +3019,25 @@ export function ReportsView() {
                 <div className="border border-amber-200 dark:border-amber-900 rounded-lg overflow-hidden">
                   <div className="px-3 py-1.5 bg-amber-50 dark:bg-amber-950/40 font-bold text-[11.5px] text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                     <span>4) الآجل / الذمم — منفصل تماماً عن الصندوق ({filteredCredit.length})</span>
-                    <span className="font-mono text-[10.5px]">
+                    <span className="font-mono tabular-nums text-[10.5px]">
                       مبيعات آجلة: {formatMoney(dailyMovementReport.totals.totalCreditSales, symbol)} · مشتريات آجلة: {formatMoney(dailyMovementReport.totals.totalCreditPurchases, symbol)}
                     </span>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-[11px]">
+                      <thead className="bg-amber-50/40 dark:bg-amber-950/20 text-amber-900 dark:text-amber-200 border-b border-amber-200/70 dark:border-amber-900/60">
+                        <tr>
+                          <th className="py-1.5 px-2 text-right font-bold">التاريخ</th>
+                          <th className="py-1.5 px-2 text-right font-bold">رقم الفاتورة</th>
+                          <th className="py-1.5 px-2 text-right font-bold">نوع العملية</th>
+                          <th className="py-1.5 px-2 text-right font-bold">العميل / المورد والفرع</th>
+                          <th className="py-1.5 px-2 text-left font-bold">قيمة الآجل</th>
+                          <th className="py-1.5 px-2 text-center font-bold no-print">التفاصيل</th>
+                        </tr>
+                      </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {filteredCredit.length === 0 ? (
-                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد حركات آجلة في الفترة.</td></tr>
+                          <tr><td colSpan={6} className="py-4 text-center text-slate-400">لا توجد حركات آجلة في الفترة ({fromDate} ← {toDate}).</td></tr>
                         ) : filteredCredit.map((r) => (
                           <tr key={r.id} className="hover:bg-amber-50/50 dark:hover:bg-amber-950/20">
                             <td className="py-1.5 px-2 font-mono whitespace-nowrap">{r.date}</td>

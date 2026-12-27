@@ -419,6 +419,280 @@ describe('erpHelpers — Permissions, Alerts, Diffs, Regions, Accounts', () => {
     assert.ok(bs.diagnostics.some((d) => d.id === 'unposted_docs'));
     assert.ok(bs.diagnostics.some((d) => d.id === 'unbalanced_entries'));
     assert.ok(bs.diagnostics.some((d) => d.id === 'cashbox_gl_diff'));
+    for (const diag of bs.diagnostics) {
+      assert.notEqual(diag.targetTab, 'tree', 'Diagnostic targetTab must not point to removed tree tab');
+    }
+  });
+
+  it('converts non-UUID sync IDs deterministically into valid canonical UUIDs', async () => {
+    const { toCanonicalUuid } = await import('./cloudSyncService');
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const valid = '123E4567-E89B-12D3-A456-426614174000';
+    assert.equal(toCanonicalUuid(valid), valid.toLowerCase());
+    const mapped1 = toCanonicalUuid('br-main');
+    const mapped2 = toCanonicalUuid('br-main');
+    assert.match(mapped1, uuidRegex);
+    assert.equal(mapped1, mapped2);
+    assert.notEqual(mapped1, toCanonicalUuid('br-other'));
+  });
+
+  it('keeps multi-currency totals separated in buildDailyMovementReport', async () => {
+    const { buildDailyMovementReport } = await import('./dailyMovementEngine');
+    const report = buildDailyMovementReport({
+      branches: [{ id: 'b1', code: 'B1', name: 'الفرع', isActive: true, city: '', phone: '', address: '', createdAt: '' }],
+      cashboxes: [
+        { id: 'cb-yer', name: 'صندوق ريال', branchId: 'b1', openingBalance: 10000, balance: 15000, currency: 'YER' } as never,
+        { id: 'cb-usd', name: 'صندوق دولار', branchId: 'b1', openingBalance: 200, balance: 300, currency: 'USD' } as never,
+      ],
+      invoices: [],
+      vouchers: [
+        { id: 'v1', branchId: 'b1', voucherNumber: 'V-1', type: 'receipt_customer', direction: 'in', date: '2026-12-20', cashboxId: 'cb-yer', amount: 5000, currency: 'YER', createdByUserId: 'u1', createdByName: 'admin', createdAt: '' } as never,
+        { id: 'v2', branchId: 'b1', voucherNumber: 'V-2', type: 'receipt_customer', direction: 'in', date: '2026-12-20', cashboxId: 'cb-usd', amount: 100, currency: 'USD', createdByUserId: 'u1', createdByName: 'admin', createdAt: '' } as never,
+      ],
+      cashTransfers: [],
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      branchId: 'all',
+      defaultCurrency: 'YER',
+    });
+    assert.equal(report.totalsByCurrency.length, 2);
+    const yer = report.totalsByCurrency.find((t) => t.currency === 'YER');
+    const usd = report.totalsByCurrency.find((t) => t.currency === 'USD');
+    assert.equal(yer?.openingBalance, 10000);
+    assert.equal(yer?.totalCashIn, 5000);
+    assert.equal(yer?.closingBalance, 15000);
+    assert.equal(usd?.openingBalance, 200);
+    assert.equal(usd?.totalCashIn, 100);
+    assert.equal(usd?.closingBalance, 300);
+    // Primary totals must NOT mix 5000 YER + 100 USD into 5100
+    assert.equal(report.totals.totalCashIn, 5000);
+  });
+
+  it('scopes computeSystemAlerts low-stock alerts to matching branch warehouses', async () => {
+    const { computeSystemAlerts } = await import('./rules');
+    const baseState = {
+      settings: { defaultGraceAlertDays: 30 },
+      branches: [
+        { id: 'b1', code: 'B1', name: 'الفرع 1', isActive: true, city: '', phone: '' },
+        { id: 'b2', code: 'B2', name: 'الفرع 2', isActive: true, city: '', phone: '' },
+      ],
+      warehouses: [
+        { id: 'w1', branchId: 'b1', name: 'مخزن 1' },
+        { id: 'w2', branchId: 'b2', name: 'مخزن 2' },
+      ],
+      customers: [],
+      invoices: [],
+      vouchers: [],
+      journalEntries: [],
+      regions: [],
+      customerGroups: [],
+      stockTransfers: [],
+      items: [
+        {
+          id: 'it-1',
+          branchId: 'b1',
+          name: 'صنف تجريبي',
+          reorderLevel: 10,
+          stockByWarehouse: { w1: 3 },
+        },
+        {
+          id: 'it-2',
+          branchId: 'b2',
+          name: 'صنف فرع آخر',
+          reorderLevel: 10,
+          stockByWarehouse: { w2: 2 },
+        },
+        {
+          id: 'it-3',
+          branchId: 'b1',
+          name: 'صنف بلا مخزن',
+          reorderLevel: 10,
+          stockByWarehouse: {},
+        },
+      ],
+    } as never;
+
+    const alertsB1 = computeSystemAlerts(baseState, 'b1', 'admin', 'b1', '2026-12-20');
+    assert.equal(alertsB1.lowStockItems.length, 1);
+    assert.equal(alertsB1.lowStockItems[0].item.id, 'it-1');
+    assert.equal(alertsB1.lowStockItems[0].totalStock, 3);
+  });
+
+  it('allows cloud_and_drive sync only when serverSubscriptionConfirmed is true (without grant)', async () => {
+    const { isCloudSyncAllowedForSubscriber } = await import('./licenseEngine');
+    const unconfirmed = isCloudSyncAllowedForSubscriber({
+      subscriptionMode: 'cloud_and_drive',
+      serverSubscriptionConfirmed: false,
+      currentDeviceFingerprint: 'DEV-1234',
+      todayIso: '2026-12-25',
+    });
+    assert.equal(unconfirmed.allowed, false);
+
+    const confirmed = isCloudSyncAllowedForSubscriber({
+      subscriptionMode: 'cloud_and_drive',
+      serverSubscriptionConfirmed: true,
+      currentDeviceFingerprint: 'DEV-1234',
+      todayIso: '2026-12-25',
+    });
+    assert.equal(confirmed.allowed, true);
+
+    const driveOnly = isCloudSyncAllowedForSubscriber({
+      subscriptionMode: 'drive_only',
+      serverSubscriptionConfirmed: true,
+      currentDeviceFingerprint: 'DEV-1234',
+      todayIso: '2026-12-25',
+    });
+    assert.equal(driveOnly.allowed, false);
+  });
+
+  it('reuses deleted invoice numbering gaps only when reuseDeletedGap is enabled', async () => {
+    const { generateNextSmartCode, getDefaultSmartNumbering } = await import('./rbacNumbering');
+    const config = getDefaultSmartNumbering();
+    config.sale = {
+      ...config.sale,
+      prefix: 'INV',
+      includeBranchCode: false,
+      yearFormat: 'none',
+      includeMonth: false,
+      separator: '-',
+      padLength: 4,
+      startAt: 1,
+    };
+    const existing = ['INV-0001', 'INV-0003'];
+    const ascending = generateNextSmartCode({
+      docKey: 'sale',
+      config,
+      existingCodes: existing,
+      dateIso: '2026-12-25',
+      reuseDeletedGap: false,
+    });
+    assert.equal(ascending, 'INV-0004');
+    const reused = generateNextSmartCode({
+      docKey: 'sale',
+      config,
+      existingCodes: existing,
+      dateIso: '2026-12-25',
+      reuseDeletedGap: true,
+    });
+    assert.equal(reused, 'INV-0002');
+  });
+
+  it('rolls back posted journal entries strictly after asOfDate in computeBalanceSheet', async () => {
+    const { computeBalanceSheet } = await import('./journalEngine');
+    // At 2026-12-10: cash=10000, equity=10000 (balanced).
+    // On 2026-12-20: cash sale of 2000 moves cash to 12000 and revenue to 2000.
+    const bsHist = computeBalanceSheet({
+      branchId: 'all',
+      asOfDate: '2026-12-10',
+      state: {
+        branches: [{ id: 'b1', code: 'B1', name: 'الفرع', isActive: true, city: '', phone: '', address: '', createdAt: '' }],
+        cashboxes: [{ id: 'cb1', branchId: 'b1', name: 'الصندوق', balance: 12000, accountId: 'acc-101' }],
+        customers: [],
+        suppliers: [],
+        warehouses: [],
+        items: [],
+        accounts: [
+          { id: 'acc-101', branchId: 'b1', code: '101', name: 'الصندوق', category: 'asset', parentId: null, balance: 12000 },
+          { id: 'acc-301', branchId: 'b1', code: '301', name: 'رأس المال', category: 'equity', parentId: null, balance: 10000 },
+          { id: 'acc-401', branchId: 'b1', code: '401', name: 'المبيعات', category: 'revenue', parentId: null, balance: 2000 },
+        ],
+        invoices: [],
+        vouchers: [],
+        journalEntries: [
+          {
+            id: 'je-post',
+            branchId: 'b1',
+            entryNumber: 'JE-20',
+            date: '2026-12-20',
+            referenceType: 'invoice',
+            referenceId: 'inv-20',
+            description: 'بيع نقدي لاحق',
+            lines: [
+              { accountId: 'acc-101', accountName: 'الصندوق', debit: 2000, credit: 0 },
+              { accountId: 'acc-401', accountName: 'المبيعات', debit: 0, credit: 2000 },
+            ],
+            totalDebit: 2000,
+            totalCredit: 2000,
+            isBalanced: true,
+            createdByUserId: 'u1',
+            createdByName: 'admin',
+            createdAt: '2026-12-20T10:00:00Z',
+          },
+        ],
+      } as never,
+    });
+    assert.equal(bsHist.assets.cashAndCashboxes, 10000);
+    assert.equal(bsHist.equity.currentNetIncome, 0);
+    assert.equal(bsHist.balanceDifference, 0);
+    assert.equal(bsHist.isBalanced, true);
+  });
+
+  it('detects below-cost sales in buildFullAlertsCenter for owners/managers', async () => {
+    const { buildFullAlertsCenter } = await import('./alertsCenterEngine');
+    const alerts = buildFullAlertsCenter({
+      branchId: 'b1',
+      todayIso: '2026-12-25',
+      symbol: 'ر.ي',
+      currentUser: {
+        id: 'u-admin',
+        username: 'admin',
+        fullName: 'المدير العام',
+        role: 'admin',
+        branchId: 'b1',
+        isActive: true,
+        permissions: {},
+      } as never,
+      state: {
+        settings: { defaultGraceAlertDays: 30, subscriptionMode: 'drive_only' },
+        branches: [{ id: 'b1', code: 'B1', name: 'الفرع 1', isActive: true, city: '', phone: '' }],
+        users: [],
+        regions: [],
+        customerGroups: [],
+        customers: [],
+        suppliers: [],
+        cashboxes: [{ id: 'cb1', branchId: 'b1', name: 'الصندوق', balance: 0, accountId: 'acc-101' }],
+        warehouses: [{ id: 'w1', branchId: 'b1', name: 'مخزن 1' }],
+        accounts: [
+          { id: 'acc-101', branchId: 'b1', code: '101', name: 'الصندوق', category: 'asset', parentId: null, balance: 0 },
+        ],
+        items: [{ id: 'it-1', branchId: 'b1', name: 'مبيد ألفا', costPrice: 1000, stockByWarehouse: { w1: 5 } }],
+        invoices: [
+          {
+            id: 'inv-loss',
+            invoiceNumber: 'INV-900',
+            type: 'sale',
+            status: 'posted',
+            branchId: 'b1',
+            warehouseId: 'w1',
+            date: '2026-12-25',
+            partyId: 'cash',
+            partyName: 'عميل نقدي',
+            paymentMethod: 'cash',
+            lines: [
+              { id: 'l1', itemId: 'it-1', itemName: 'مبيد ألفا', unit: 'piece', quantity: 2, unitPrice: 700, costPrice: 1000, lineTotal: 1400, isSpecial: false, specialGroupId: null },
+            ],
+            subtotal: 1400,
+            discount: 0,
+            netTotal: 1400,
+            totalCost: 2000,
+            createdByUserId: 'u-admin',
+            createdByName: 'المدير العام',
+            createdByRole: 'admin',
+            createdAt: '2026-12-25T09:00:00Z',
+          },
+        ],
+        vouchers: [],
+        journalEntries: [],
+        dailyShiftClosings: [],
+        stockRequests: [],
+        syncOutbox: [],
+        auditLogs: [],
+        alertActions: [],
+      } as never,
+    });
+    const belowCost = alerts.find((a) => a.category === 'below_cost_sale');
+    assert.ok(belowCost, 'Expected below_cost_sale alert to be emitted');
+    assert.equal(belowCost?.amount, 600);
+    assert.equal(belowCost?.entityName, 'INV-900');
   });
 });
-

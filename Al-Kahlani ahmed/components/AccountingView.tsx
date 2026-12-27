@@ -8,9 +8,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
+  FileText,
   FolderTree,
   Lock,
   Plus,
+  Printer,
   RefreshCw,
   Scale,
   Search,
@@ -27,7 +29,8 @@ import {
   generateNextChildAccountCode,
   isEmployeeLinkingAllowedForParent,
 } from '../utils/coaGuardService';
-import { computeGeneralLedger } from '../utils/journalEngine';
+import { computeGeneralLedger, computeYearEndClosingPreview } from '../utils/journalEngine';
+import { filterCashboxesForUser } from '../utils/rbacNumbering';
 import { matchesSmartQuery } from '../utils/searchUtils';
 import { OpeningBalancesPanel } from './OpeningBalancesPanel';
 import { AutocompleteSelect } from './ui/AutocompleteSelect';
@@ -67,6 +70,7 @@ export function AccountingView() {
     deleteBudget,
     createManualJournalEntry,
     runJournalBackfill,
+    executeYearEndClosing,
     updateSettings,
     pushToast,
   } = useStore();
@@ -124,6 +128,33 @@ export function AccountingView() {
   const [ledgerFromDate, setLedgerFromDate] = useState('2026-01-01');
   const [ledgerToDate, setLedgerToDate] = useState(todayIso);
 
+  // Consolidated Account Statement modal (supports parent/group accounts rolling up all descendants!)
+  const [statementAccountId, setStatementAccountId] = useState<string | null>(null);
+  const [stmtFromDate, setStmtFromDate] = useState(() => `${todayIso.slice(0, 4)}-01-01`);
+  const [stmtToDate, setStmtToDate] = useState(todayIso);
+
+  // Safe Year-End Closing modal (revenue & expense -> acc-302 ONLY)
+  const [yearEndModalOpen, setYearEndModalOpen] = useState(false);
+  const [yearEndDate, setYearEndDate] = useState(() => `${todayIso.slice(0, 4)}-12-31`);
+  const [yearEndNotes, setYearEndNotes] = useState('');
+  const yearEndPreview = useMemo(() => {
+    if (!yearEndModalOpen) return null;
+    return computeYearEndClosingPreview({
+      state,
+      closingDate: yearEndDate || todayIso,
+      branchId: workingBranchId,
+    });
+  }, [yearEndModalOpen, state, yearEndDate, workingBranchId, todayIso]);
+
+  useEffect(() => {
+    if (!statementAccountId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setStatementAccountId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [statementAccountId]);
+
   const canManageAccounts = hasPermission(currentUser, 'canManageAccounts');
   const canManageCashboxes = hasPermission(currentUser, 'canManageCashboxes');
   const canDelete = hasPermission(currentUser, 'canDelete');
@@ -169,7 +200,10 @@ export function AccountingView() {
 
   const scopedCashboxes = useMemo(() => {
     if (!currentUser) return [];
-    return scopeByBranch(state.cashboxes, activeBranchId, currentUser.role, currentUser.branchId);
+    return filterCashboxesForUser(
+      scopeByBranch(state.cashboxes, activeBranchId, currentUser.role, currentUser.branchId),
+      currentUser
+    );
   }, [state.cashboxes, activeBranchId, currentUser]);
 
   useEffect(() => {
@@ -401,6 +435,16 @@ export function AccountingView() {
           </td>
           <td className="py-1.5 px-2.5">
             <div className="flex items-center justify-center gap-1">
+              <button
+                type="button"
+                data-testid={`account-statement-btn-${acc.code}`}
+                title={hasChildren ? `كشف حساب مجمّع لـ ${acc.name} وجميع حساباته الفرعية` : `كشف حساب ${acc.name}`}
+                aria-label={`كشف حساب ${acc.name}`}
+                onClick={() => setStatementAccountId(acc.id)}
+                className="p-1 text-slate-500 hover:text-sky-700 dark:hover:text-sky-300 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+              </button>
               {canManageAccounts && !isArchived && (
                 <button
                   type="button"
@@ -1203,6 +1247,15 @@ export function AccountingView() {
                     <span>فك الإقفال</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  data-testid="open-year-end-closing-btn"
+                  onClick={() => setYearEndModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-slate-900 text-white dark:bg-sky-600 font-bold text-[11px] hover:opacity-90 cursor-pointer"
+                >
+                  <Scale className="w-3.5 h-3.5" />
+                  <span>إقفال السنة المالية</span>
+                </button>
               </div>
             </div>
           )}
@@ -1834,65 +1887,453 @@ export function AccountingView() {
             </button>
           </form>
 
-          <div className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
                 <tr>
-                  <th className="text-right py-2.5 px-4 font-medium">الحساب · الفرع</th>
-                  <th className="text-right py-2.5 px-4 font-medium">السنة</th>
-                  <th className="text-left py-2.5 px-4 font-medium">المخطط</th>
-                  <th className="text-left py-2.5 px-4 font-medium">الفعلي</th>
-                  <th className="text-left py-2.5 px-4 font-medium">نسبة الصرف</th>
-                  <th className="text-center py-2.5 px-4 font-medium">حذف</th>
+                  <th className="text-right py-2.5 px-3 font-medium">الحساب · الفرع</th>
+                  <th className="text-right py-2.5 px-3 font-medium">السنة</th>
+                  <th className="text-left py-2.5 px-3 font-medium">المخطط</th>
+                  <th className="text-left py-2.5 px-3 font-medium">الفعلي (GL)</th>
+                  <th className="text-left py-2.5 px-3 font-medium">الفارق</th>
+                  <th className="text-left py-2.5 px-3 font-medium">نسبة التنفيذ</th>
+                  <th className="text-center py-2.5 px-3 font-medium">حذف</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {scopedBudgets.map((b) => {
-                  const acc = state.accounts.find((a) => a.id === b.accountId);
-                  const br = state.branches.find((x) => x.id === b.branchId);
-                  const actualFromVouchers = state.vouchers
-                    .filter(
-                      (v) =>
-                        v.branchId === b.branchId &&
-                        v.accountId === b.accountId &&
-                        v.date.startsWith(String(b.fiscalYear))
-                    )
-                    .reduce((s, v) => s + v.amount, 0);
-                  const actual = Math.max(actualFromVouchers, acc?.branchId === b.branchId ? acc.balance : 0);
-                  const pct = b.plannedAmount > 0 ? Math.round((actual / b.plannedAmount) * 100) : 0;
-                  return (
-                    <tr key={b.id}>
-                      <td className="py-3 px-4">
-                        <div className="font-semibold">{acc?.name ?? b.accountId}</div>
-                        <div className="text-[11px] text-slate-500">{br?.name}</div>
-                      </td>
-                      <td className="py-3 px-4 num">{b.fiscalYear}</td>
-                      <td className="py-3 px-4 text-left num">{formatMoney(b.plannedAmount, symbol)}</td>
-                      <td className="py-3 px-4 text-left num font-semibold">
-                        {formatMoney(actual, symbol)}
-                      </td>
-                      <td className="py-3 px-4 text-left num">
-                        <span className={pct > 90 ? 'text-red-700 font-semibold' : 'text-emerald-700'}>
-                          {pct}%
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        {canDelete && (
-                          <button
-                            type="button"
-                            aria-label="حذف الميزانية"
-                            onClick={() => deleteBudget(b.id)}
-                            className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                {scopedBudgets.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-slate-500">
+                      لا توجد ميزانيات تقديرية مسجلة لهذا النطاق بعد.
+                    </td>
+                  </tr>
+                ) : (
+                  scopedBudgets.map((b) => {
+                    const acc = state.accounts.find((a) => a.id === b.accountId);
+                    const br = state.branches.find((x) => x.id === b.branchId);
+                    const yearPrefix = String(b.fiscalYear);
+                    const isDebitNormal =
+                      !acc || acc.category === 'expense' || acc.category === 'asset';
+                    const actual = (state.journalEntries || [])
+                      .filter(
+                        (je) =>
+                          !je.isReversed &&
+                          (b.branchId === 'all' || je.branchId === b.branchId) &&
+                          (je.date || '').startsWith(yearPrefix)
+                      )
+                      .reduce((sum, je) => {
+                        const lineDelta = (je.lines || [])
+                          .filter((ln) => ln.accountId === b.accountId)
+                          .reduce(
+                            (ls, ln) =>
+                              ls +
+                              (isDebitNormal
+                                ? (Number(ln.debit) || 0) - (Number(ln.credit) || 0)
+                                : (Number(ln.credit) || 0) - (Number(ln.debit) || 0)),
+                            0
+                          );
+                        return sum + lineDelta;
+                      }, 0);
+                    const variance = b.plannedAmount - actual;
+                    const pct =
+                      b.plannedAmount > 0 ? Math.round((actual / b.plannedAmount) * 100) : 0;
+                    const isOver = isDebitNormal ? variance < 0 : variance > 0;
+                    return (
+                      <tr key={b.id} data-testid={`budget-row-${b.id}`}>
+                        <td className="py-3 px-3">
+                          <div className="font-semibold">{acc?.name ?? b.accountId}</div>
+                          <div className="text-[11px] text-slate-500">{br?.name || 'الفرع الرئيسي'}</div>
+                        </td>
+                        <td className="py-3 px-3 num">{b.fiscalYear}</td>
+                        <td className="py-3 px-3 text-left num">{formatMoney(b.plannedAmount, symbol)}</td>
+                        <td className="py-3 px-3 text-left num font-semibold">
+                          {formatMoney(actual, symbol)}
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-left num font-bold ${
+                            isOver
+                              ? 'text-red-700 dark:text-red-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {variance > 0 ? '+' : ''}
+                          {formatMoney(variance, symbol)}
+                        </td>
+                        <td className="py-3 px-3 text-left num">
+                          <span
+                            className={
+                              pct > 100
+                                ? 'text-red-700 dark:text-red-400 font-bold'
+                                : pct > 90
+                                  ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                  : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                            }
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                            {pct}%
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          {canDelete && (
+                            <button
+                              type="button"
+                              aria-label="حذف الميزانية"
+                              onClick={() => deleteBudget(b.id)}
+                              className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Consolidated Account Statement Modal (works for BOTH leaf and parent/group accounts including Expenses!) */}
+      {statementAccountId && (() => {
+        const targetAcc = scopedAccounts.find((a) => a.id === statementAccountId)
+          || state.accounts.find((a) => a.id === statementAccountId);
+        if (!targetAcc) return null;
+
+        const subtreeIds = new Set<string>([targetAcc.id]);
+        const stack = [targetAcc.id];
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          for (const candidate of state.accounts) {
+            if (candidate.parentId === cur && !subtreeIds.has(candidate.id)) {
+              subtreeIds.add(candidate.id);
+              stack.push(candidate.id);
+            }
+          }
+        }
+        const subAccountCount = subtreeIds.size - 1;
+        const isDebitNormal = targetAcc.category === 'asset' || targetAcc.category === 'expense';
+        const accById = new Map(state.accounts.map((a) => [a.id, a]));
+
+        const relevantEntries = (state.journalEntries || [])
+          .filter((je) => {
+            if (je.isReversed) return false;
+            if (activeBranchId !== 'all' && je.branchId !== activeBranchId) return false;
+            if (currentUser.role !== 'admin' && je.branchId !== currentUser.branchId) return false;
+            return true;
+          })
+          .sort((a, b) => {
+            const dc = a.date.localeCompare(b.date);
+            if (dc !== 0) return dc;
+            return (a.createdAt || '').localeCompare(b.createdAt || '');
+          });
+
+        let openingBal = 0;
+        let totalDebit = 0;
+        let totalCredit = 0;
+        let running = 0;
+        const rows: Array<{
+          key: string;
+          date: string;
+          entryNumber: string;
+          subAccountLabel: string;
+          description: string;
+          debit: number;
+          credit: number;
+          balance: number;
+        }> = [];
+
+        for (const je of relevantEntries) {
+          for (let idx = 0; idx < je.lines.length; idx += 1) {
+            const ln = je.lines[idx];
+            if (!subtreeIds.has(ln.accountId)) continue;
+            const d = roundMoney(Number(ln.debit) || 0);
+            const c = roundMoney(Number(ln.credit) || 0);
+            const delta = isDebitNormal ? d - c : c - d;
+            if (stmtFromDate && je.date < stmtFromDate) {
+              openingBal = roundMoney(openingBal + delta);
+              continue;
+            }
+            if (stmtToDate && je.date > stmtToDate) continue;
+            if (rows.length === 0) running = openingBal;
+            totalDebit = roundMoney(totalDebit + d);
+            totalCredit = roundMoney(totalCredit + c);
+            running = roundMoney(running + delta);
+            const subAcc = accById.get(ln.accountId);
+            rows.push({
+              key: `${je.id}-${idx}`,
+              date: je.date,
+              entryNumber: je.referenceNumber || je.entryNumber,
+              subAccountLabel: subAcc ? `${subAcc.code} — ${subAcc.name}` : ln.accountName || ln.accountId,
+              description: ln.memo || je.description || '—',
+              debit: d,
+              credit: c,
+              balance: running,
+            });
+          }
+        }
+        const closingBal = rows.length > 0 ? running : openingBal;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`كشف حساب ${targetAcc.name}`}
+            data-testid="account-statement-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/55"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setStatementAccountId(null);
+            }}
+          >
+            <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+              <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-display font-bold truncate">
+                    كشف حساب: {targetAcc.code} — {targetAcc.name}
+                    {subAccountCount > 0 ? ` (مجمّع · يشمل ${subAccountCount} حساب فرعي)` : ''}
+                  </h2>
+                  <p className="text-[11px] text-slate-300">
+                    التصنيف: {CATEGORY_LABELS[targetAcc.category]} · يعرض جميع القيود والحركات المرحلة للحساب وفروعه
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 no-print">
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>طباعة</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="إغلاق كشف الحساب"
+                    onClick={() => setStatementAccountId(null)}
+                    className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-5 py-3 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">من:</span>
+                    <input
+                      type="date"
+                      value={stmtFromDate}
+                      onChange={(e) => setStmtFromDate(e.target.value)}
+                      className="h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 num"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">إلى:</span>
+                    <input
+                      type="date"
+                      value={stmtToDate}
+                      onChange={(e) => setStmtToDate(e.target.value)}
+                      className="h-8 px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 num"
+                    />
+                  </label>
+                </div>
+                <div className="text-xs font-semibold text-slate-600 dark:text-slate-300 num">
+                  رصيد سابق: {formatMoney(openingBal, symbol)} · عدد الحركات: {rows.length}
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                    <tr>
+                      <th className="text-right py-2.5 px-3 font-medium">التاريخ</th>
+                      <th className="text-right py-2.5 px-3 font-medium">المرجع</th>
+                      <th className="text-right py-2.5 px-3 font-medium">الحساب الفرعي</th>
+                      <th className="text-right py-2.5 px-3 font-medium">البيان</th>
+                      <th className="text-left py-2.5 px-3 font-medium">مدين</th>
+                      <th className="text-left py-2.5 px-3 font-medium">دائن</th>
+                      <th className="text-left py-2.5 px-3 font-medium">الرصيد التراكمي</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {rows.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-slate-400">
+                          لا توجد حركات مرحلة لهذا الحساب أو فروعه خلال الفترة المحددة.
+                        </td>
+                      </tr>
+                    ) : (
+                      rows.map((r) => (
+                        <tr key={r.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="py-2 px-3 num whitespace-nowrap">{r.date}</td>
+                          <td className="py-2 px-3 font-mono whitespace-nowrap">{r.entryNumber}</td>
+                          <td className="py-2 px-3 font-medium text-sky-800 dark:text-sky-300">{r.subAccountLabel}</td>
+                          <td className="py-2 px-3">{r.description}</td>
+                          <td className="py-2 px-3 text-left num font-semibold">
+                            {r.debit > 0 ? formatMoney(r.debit, symbol) : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-left num font-semibold">
+                            {r.credit > 0 ? formatMoney(r.credit, symbol) : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-left num font-bold">{formatMoney(r.balance, symbol)}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                  <tfoot className="bg-slate-100 dark:bg-slate-800/90 border-t border-slate-300 dark:border-slate-700 font-bold text-xs">
+                    <tr>
+                      <td colSpan={4} className="py-2.5 px-3 text-right">
+                        الإجمالي وصافي الرصيد الختامي ({targetAcc.name})
+                      </td>
+                      <td className="py-2.5 px-3 text-left num">{formatMoney(totalDebit, symbol)}</td>
+                      <td className="py-2.5 px-3 text-left num">{formatMoney(totalCredit, symbol)}</td>
+                      <td className="py-2.5 px-3 text-left num text-sky-800 dark:text-sky-300">
+                        {formatMoney(closingBal, symbol)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Safe Year-End Closing Modal */}
+      {yearEndModalOpen && yearEndPreview && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          data-testid="year-end-closing-modal"
+          onClick={() => setYearEndModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Scale className="w-4 h-4 text-sky-600" />
+                  <span>إقفال السنة المالية الآمن (ترحيل الأرباح/الخسائر المحتجزة)</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  يقفل هذا الإجراء حسابات الإيرادات والمصروفات فقط في حساب{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {yearEndPreview.retainedEarningsAccountName}
+                  </strong>
+                  .
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setYearEndModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="إغلاق"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+              <div className="space-y-1">
+                <div className="font-bold">ضمان عدم المساس بحسابات الميزانية والأطراف:</div>
+                <p className="leading-relaxed">
+                  تبقى أرصدة{' '}
+                  <strong>{yearEndPreview.untouchedGuarantee.customersCount}</strong> عميل،{' '}
+                  <strong>{yearEndPreview.untouchedGuarantee.suppliersCount}</strong> مورد،{' '}
+                  <strong>{yearEndPreview.untouchedGuarantee.cashboxesCount}</strong> صندوق،
+                  إضافةً إلى المخزون والبنوك والأصول والالتزامات ورأس المال{' '}
+                  <strong>كما هي 100% دون أي تصفير.</strong>
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="block space-y-1">
+                <span className="font-bold text-slate-700 dark:text-slate-200">تاريخ الإقفال</span>
+                <input
+                  type="date"
+                  value={yearEndDate}
+                  onChange={(e) => setYearEndDate(e.target.value)}
+                  className="h-9 w-full px-3 num rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-bold text-slate-700 dark:text-slate-200">بيان القيد (اختياري)</span>
+                <input
+                  type="text"
+                  value={yearEndNotes}
+                  onChange={(e) => setYearEndNotes(e.target.value)}
+                  placeholder={`إقفال السنة المالية ${yearEndDate.slice(0, 4)}`}
+                  className="h-9 w-full px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 text-xs">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50">
+                <div className="text-[11px] text-slate-500">إجمالي الإيرادات المقفلَة</div>
+                <div className="text-sm font-extrabold num text-sky-700 dark:text-sky-400 mt-1">
+                  {formatMoney(yearEndPreview.totalRevenue, symbol)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50">
+                <div className="text-[11px] text-slate-500">إجمالي المصروفات المقفلَة</div>
+                <div className="text-sm font-extrabold num text-amber-700 dark:text-amber-400 mt-1">
+                  {formatMoney(yearEndPreview.totalExpense, symbol)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50">
+                <div className="text-[11px] text-slate-500">الصافي المرحّل للأرباح المبقاة</div>
+                <div
+                  className={`text-sm font-extrabold num mt-1 ${
+                    yearEndPreview.netIncome >= 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-rose-700 dark:text-rose-400'
+                  }`}
+                >
+                  {formatMoney(yearEndPreview.netIncome, symbol)}
+                </div>
+              </div>
+            </div>
+
+            <div className="text-[11px] text-slate-500">
+              عدد حسابات الإيرادات: <strong className="num">{yearEndPreview.revenueRows.length}</strong>{' '}
+              | عدد حسابات المصروفات: <strong className="num">{yearEndPreview.expenseRows.length}</strong>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 pt-3">
+              <button
+                type="button"
+                onClick={() => setYearEndModalOpen(false)}
+                className="h-9 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={yearEndPreview.revenueRows.length === 0 && yearEndPreview.expenseRows.length === 0}
+                onClick={() => {
+                  const res = executeYearEndClosing({
+                    closingDate: yearEndDate,
+                    branchId: workingBranchId,
+                    notes: yearEndNotes,
+                  });
+                  if (res.ok) {
+                    setYearEndModalOpen(false);
+                    setYearEndNotes('');
+                  } else {
+                    pushToast('warning', res.error || 'تعذر تنفيذ قيد الإقفال.');
+                  }
+                }}
+                className="h-9 px-5 rounded-lg bg-slate-900 dark:bg-sky-600 text-white text-xs font-bold disabled:opacity-40 cursor-pointer"
+              >
+                تنفيذ قيد الإقفال وحماية الأرصدة
+              </button>
+            </div>
           </div>
         </div>
       )}

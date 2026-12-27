@@ -21,7 +21,11 @@ import { getBranchPrintHeader, normalizeArabicText } from '../utils/erpHelpers';
 import { filterWarehousesForUser, hasBranchPermission } from '../utils/rbacNumbering';
 import { formatInventoryStockUnit, formatMixedUnitBreakdown } from '../utils/inventoryUnitsService';
 import { formatMoney, getItemTotalStock, scopeByBranch } from '../utils/rules';
-import { canMutateMasterCatalog, filterItemStocksForBranch } from '../utils/masterCatalogService';
+import {
+  buildGlobalCatalogItemsForBranch,
+  canMutateMasterCatalog,
+  filterItemStocksForBranch,
+} from '../utils/masterCatalogService';
 import { ExcelImportModal } from './ExcelImportModal';
 import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 
@@ -191,9 +195,20 @@ export function InventoryView() {
 
   const scopedItems = useMemo(() => {
     if (!currentUser) return [];
-    const list = scopeByBranch(state.items, activeBranchId, currentUser.role, currentUser.branchId)
-      .filter((i) => !i.isArchived)
-      .map((i) => filterItemStocksForBranch(i, branchWarehouseIds, currentUser.role))
+    const baseItems =
+      state.settings.showGlobalItemCatalogInBranches !== false && activeBranchId !== 'all'
+        ? buildGlobalCatalogItemsForBranch({
+            items: state.items,
+            masterItems: state.masterItems,
+            branchId: workingBranchId,
+            branchWarehouseIds,
+            role: currentUser.role,
+          })
+        : scopeByBranch(state.items, activeBranchId, currentUser.role, currentUser.branchId)
+            .filter((i) => !i.isArchived)
+            .map((i) => filterItemStocksForBranch(i, branchWarehouseIds, currentUser.role));
+
+    const list = baseItems
       .filter((i) => {
         if (filterSpecial === 'special') return Boolean(i.specialGroupId);
         if (filterSpecial === 'low') return getItemTotalStock(i) <= i.reorderLevel;
@@ -226,7 +241,18 @@ export function InventoryView() {
           return (a.name || '').localeCompare(b.name || '', 'ar');
       }
     });
-  }, [state.items, activeBranchId, currentUser, filterSpecial, search, sortBy, branchWarehouseIds]);
+  }, [
+    state.items,
+    state.masterItems,
+    state.settings.showGlobalItemCatalogInBranches,
+    activeBranchId,
+    workingBranchId,
+    currentUser,
+    filterSpecial,
+    search,
+    sortBy,
+    branchWarehouseIds,
+  ]);
 
   const workingBranch = state.branches.find((b) => b.id === workingBranchId) ?? null;
   const branchHeader = getBranchPrintHeader(workingBranch, state.settings, DEFAULT_BRAND_LOGO);
@@ -238,10 +264,27 @@ export function InventoryView() {
 
   const allScopedItems = useMemo(() => {
     if (!currentUser) return [];
+    if (state.settings.showGlobalItemCatalogInBranches !== false && activeBranchId !== 'all') {
+      return buildGlobalCatalogItemsForBranch({
+        items: state.items,
+        masterItems: state.masterItems,
+        branchId: workingBranchId,
+        branchWarehouseIds,
+        role: currentUser.role,
+      });
+    }
     return scopeByBranch(state.items, activeBranchId, currentUser.role, currentUser.branchId)
       .filter((i) => !i.isArchived)
       .map((i) => filterItemStocksForBranch(i, branchWarehouseIds, currentUser.role));
-  }, [state.items, activeBranchId, currentUser, branchWarehouseIds]);
+  }, [
+    state.items,
+    state.masterItems,
+    state.settings.showGlobalItemCatalogInBranches,
+    activeBranchId,
+    workingBranchId,
+    currentUser,
+    branchWarehouseIds,
+  ]);
 
   const barcodeItems = useMemo(() => {
     const q = barcodeSearch.trim().toLowerCase();
@@ -1883,35 +1926,45 @@ export function InventoryView() {
                 {extraUnits.length > 0 ? (
                   <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-900">
                     <table className="w-full text-[11.5px]">
-                      <thead>
+                      <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700">
                         <tr>
-                          <th className="py-1.5 px-2 text-right">الوحدة</th>
-                          <th className="py-1.5 px-2 text-center">الباركود</th>
-                          <th className="py-1.5 px-2 text-center">العبوة</th>
-                          <th className="py-1.5 px-2 text-left">سعر البيع</th>
-                          <th className="py-1.5 px-2 text-center w-10">حذف</th>
+                          <th className="py-1.5 px-2 text-right font-bold">اسم الوحدة</th>
+                          <th className="py-1.5 px-2 text-center font-bold">الباركود</th>
+                          <th className="py-1.5 px-2 text-center font-bold">التحويل للوحدة الأساسية</th>
+                          <th className="py-1.5 px-2 text-left font-bold">التكلفة المقدّرة</th>
+                          <th className="py-1.5 px-2 text-left font-bold">سعر البيع</th>
+                          <th className="py-1.5 px-2 text-center w-10 font-bold">حذف</th>
                         </tr>
                       </thead>
-                      <tbody>
-                        {extraUnits.map((eu) => (
-                          <tr key={eu.id}>
-                            <td className="py-1.5 px-2 font-semibold">{eu.unitName}</td>
-                            <td className="py-1.5 px-2 text-center font-mono">{eu.barcode || '—'}</td>
-                            <td className="py-1.5 px-2 text-center font-mono">{eu.packFactor}</td>
-                            <td className="py-1.5 px-2 text-left font-mono font-bold">
-                              {formatMoney(eu.sellPrice, symbol)}
-                            </td>
-                            <td className="py-1.5 px-2 text-center">
-                              <button
-                                type="button"
-                                onClick={() => setExtraUnits((prev) => prev.filter((x) => x.id !== eu.id))}
-                                className="text-red-600 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5 mx-auto" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {extraUnits.map((eu) => {
+                          const baseCost = Number(costPrice) || 0;
+                          const unitCostEst = Math.round(baseCost * (Number(eu.packFactor) || 1) * 100) / 100;
+                          return (
+                            <tr key={eu.id}>
+                              <td className="py-1.5 px-2 font-semibold">{eu.unitName}</td>
+                              <td className="py-1.5 px-2 text-center font-mono">{eu.barcode || '—'}</td>
+                              <td className="py-1.5 px-2 text-center font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                                1 {eu.unitName} = {eu.packFactor} {unit || 'أساسية'}
+                              </td>
+                              <td className="py-1.5 px-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                {baseCost > 0 ? formatMoney(unitCostEst, symbol) : '—'}
+                              </td>
+                              <td className="py-1.5 px-2 text-left font-mono tabular-nums font-bold">
+                                {formatMoney(eu.sellPrice, symbol)}
+                              </td>
+                              <td className="py-1.5 px-2 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => setExtraUnits((prev) => prev.filter((x) => x.id !== eu.id))}
+                                  className="text-red-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 mx-auto" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

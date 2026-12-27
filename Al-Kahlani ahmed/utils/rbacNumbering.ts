@@ -621,6 +621,7 @@ export function getDefaultSmartNumbering(): SmartNumberingConfig {
     groupCodePad: 2,
     includeBranchInGroupCode: true,
     useShortBranchSegment: true,
+    globalSequenceAcrossBranches: true,
     customer: {
       prefix: 'C',
       includeBranchCode: true,
@@ -1306,9 +1307,19 @@ export function generateNextSmartCode(params: {
   group?: CustomerGroup | null;
   groupIndex?: number;
   dateIso?: string;
+  reuseDeletedGap?: boolean;
 }): string {
-  const { docKey, config, existingCodes, branch, branchIndex = 1, group, groupIndex = 1, dateIso } =
-    params;
+  const {
+    docKey,
+    config,
+    existingCodes,
+    branch,
+    branchIndex = 1,
+    group,
+    groupIndex = 1,
+    dateIso,
+    reuseDeletedGap = false,
+  } = params;
   const rule: DocNumberingRule = config[docKey] ?? getDefaultSmartNumbering()[docKey]!;
   const existingSet = new Set(existingCodes.map((c) => c.trim().toUpperCase()));
 
@@ -1359,24 +1370,70 @@ export function generateNextSmartCode(params: {
       ? branch.docNumberRangeEnd
       : undefined;
 
-  let nextSeq = Math.max(1, branchOverride ?? branchRangeStart ?? rule.startAt ?? 1);
+  const baseStart = Math.max(1, branchOverride ?? branchRangeStart ?? rule.startAt ?? 1);
+  let nextSeq = baseStart;
+  const usedSeqs = reuseDeletedGap ? new Set<number>() : null;
+
+  const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const useGlobalBranchSeq =
+    Boolean(rule.includeBranchCode) &&
+    !rule.includeGroupCode &&
+    config.globalSequenceAcrossBranches !== false &&
+    !isSimpleSequential &&
+    (isTransactionalDoc ||
+      docKey === 'quote' ||
+      docKey === 'stock_transfer' ||
+      docKey === 'customer_transfer' ||
+      docKey === 'journal_entry');
+  let globalStemRe: RegExp | null = null;
+  if (useGlobalBranchSeq) {
+    const partsRe: string[] = [];
+    if (rule.prefix.trim()) partsRe.push(escRe(rule.prefix.trim().toUpperCase()));
+    partsRe.push('[A-Z0-9]+'); // Matches any branch code segment across the entire enterprise
+    if (rule.includeGroupCode) partsRe.push('[A-Z0-9]+');
+    if (rule.yearFormat !== 'none') {
+      const yyyy = (dateIso || new Date().toISOString().slice(0, 10)).slice(0, 4);
+      const yy = yyyy.slice(2, 4);
+      const mm = (dateIso || new Date().toISOString().slice(0, 10)).slice(5, 7);
+      const baseYear = rule.yearFormat === 'YYYY' ? yyyy : yy;
+      partsRe.push(escRe(rule.includeMonth ? `${baseYear}${mm}` : baseYear));
+    }
+    const sepRe = escRe(rule.separator);
+    globalStemRe = new RegExp(`^${partsRe.join(sepRe)}${sepRe}(\\d+)$`);
+  }
 
   for (const raw of existingCodes) {
     const upper = raw.trim().toUpperCase();
-    if (stem ? upper.startsWith(stem) : /^\d+$/.test(upper)) {
-      const tail = stem ? upper.slice(stem.length) : upper;
-      if (/^\d+$/.test(tail)) {
-        const num = parseInt(tail, 10);
-        if (
-          Number.isFinite(num) &&
-          (!branchRangeStart || num >= branchRangeStart) &&
-          (!branchRangeEnd || num <= branchRangeEnd) &&
-          num >= nextSeq
-        ) {
+    let tail: string | null = null;
+    if (globalStemRe) {
+      const gm = upper.match(globalStemRe);
+      if (gm && gm[1]) tail = gm[1];
+    } else if (stem ? upper.startsWith(stem) : /^\d+$/.test(upper)) {
+      const candidateTail = stem ? upper.slice(stem.length) : upper;
+      if (/^\d+$/.test(candidateTail)) tail = candidateTail;
+    }
+    if (tail) {
+      const num = parseInt(tail, 10);
+      if (
+        Number.isFinite(num) &&
+        (!branchRangeStart || num >= branchRangeStart) &&
+        (!branchRangeEnd || num <= branchRangeEnd)
+      ) {
+        if (usedSeqs) {
+          usedSeqs.add(num);
+        } else if (num >= nextSeq) {
           nextSeq = num + 1;
         }
       }
     }
+  }
+
+  if (usedSeqs) {
+    let candidateSeq = baseStart;
+    while (usedSeqs.has(candidateSeq) && (!branchRangeEnd || candidateSeq < branchRangeEnd)) {
+      candidateSeq++;
+    }
+    nextSeq = candidateSeq;
   }
 
   while (true) {
@@ -1428,21 +1485,457 @@ export function roleBadgeArabic(role: UserRole): string {
 }
 
 /**
- * Filters warehouses visible/usable by the given user:
- * - Admin always sees every warehouse.
- * - Non-admin sees warehouses with empty/unset assignedUserIds OR where assignedUserIds includes user.id.
+ * Checks whether a user can access/post to a warehouse:
+ * - Admin always has full access.
+ * - Checks BOTH user.allowedWarehouseIds (if non-empty) AND warehouse.assignedUserIds (if non-empty).
  */
-export function filterWarehousesForUser<T extends { assignedUserIds?: string[] }>(
+export function canUserUseWarehouse(
+  warehouse: { id: string; assignedUserIds?: string[] } | null | undefined,
+  user: Pick<UserAccount, 'id' | 'role' | 'allowedWarehouseIds'> | null | undefined
+): boolean {
+  if (!user || !warehouse) return false;
+  if (user.role === 'admin') return true;
+  if (Array.isArray(user.allowedWarehouseIds) && user.allowedWarehouseIds.length > 0) {
+    if (!user.allowedWarehouseIds.includes(warehouse.id)) return false;
+  }
+  if (Array.isArray(warehouse.assignedUserIds) && warehouse.assignedUserIds.length > 0) {
+    if (!warehouse.assignedUserIds.includes(user.id)) return false;
+  }
+  return true;
+}
+
+/**
+ * Filters warehouses visible/usable by the given user (bidirectional: warehouse.assignedUserIds & user.allowedWarehouseIds).
+ */
+export function filterWarehousesForUser<T extends { id?: string; assignedUserIds?: string[] }>(
   warehouses: T[],
-  user: Pick<UserAccount, 'id' | 'role'> | null | undefined
+  user: Pick<UserAccount, 'id' | 'role' | 'allowedWarehouseIds'> | null | undefined
 ): T[] {
   if (!user) return [];
   if (user.role === 'admin') return warehouses;
-  return warehouses.filter(
-    (w) =>
-      !w.assignedUserIds ||
-      w.assignedUserIds.length === 0 ||
-      w.assignedUserIds.includes(user.id)
-  );
+  return warehouses.filter((w) => {
+    const wid = w.id || '';
+    if (wid && Array.isArray(user.allowedWarehouseIds) && user.allowedWarehouseIds.length > 0) {
+      if (!user.allowedWarehouseIds.includes(wid)) return false;
+    }
+    if (Array.isArray(w.assignedUserIds) && w.assignedUserIds.length > 0) {
+      if (!w.assignedUserIds.includes(user.id)) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Checks whether a user can access/post to a cashbox:
+ * - Admin always has full access.
+ * - Checks BOTH user.allowedCashboxIds (if non-empty) AND cashbox.assignedUserIds (if non-empty).
+ */
+export function canUserUseCashbox(
+  cashbox: { id: string; assignedUserIds?: string[] } | null | undefined,
+  user: Pick<UserAccount, 'id' | 'role' | 'allowedCashboxIds'> | null | undefined
+): boolean {
+  if (!user || !cashbox) return false;
+  if (user.role === 'admin') return true;
+  if (Array.isArray(user.allowedCashboxIds) && user.allowedCashboxIds.length > 0) {
+    if (!user.allowedCashboxIds.includes(cashbox.id)) return false;
+  }
+  if (Array.isArray(cashbox.assignedUserIds) && cashbox.assignedUserIds.length > 0) {
+    if (!cashbox.assignedUserIds.includes(user.id)) return false;
+  }
+  return true;
+}
+
+/**
+ * Filters cashboxes visible/usable by the given user (bidirectional: cashbox.assignedUserIds & user.allowedCashboxIds).
+ */
+export function filterCashboxesForUser<T extends { id: string; assignedUserIds?: string[] }>(
+  cashboxes: T[],
+  user: Pick<UserAccount, 'id' | 'role' | 'allowedCashboxIds'> | null | undefined
+): T[] {
+  if (!user) return [];
+  if (user.role === 'admin') return cashboxes;
+  return cashboxes.filter((cb) => canUserUseCashbox(cb, user));
+}
+
+export function resolveDefaultCashboxId(
+  cashboxes: Array<{ id: string; branchId: string; isPrimary?: boolean; assignedUserIds?: string[] }>,
+  branch: { id: string; defaultCashboxId?: string } | null | undefined,
+  user: Pick<UserAccount, 'id' | 'role' | 'allowedCashboxIds' | 'defaultCashboxId'> | null | undefined
+): string {
+  const branchCbs = branch ? cashboxes.filter((c) => c.branchId === branch.id) : cashboxes;
+  const allowed = filterCashboxesForUser(branchCbs, user);
+  if (user?.defaultCashboxId && allowed.some((c) => c.id === user.defaultCashboxId)) {
+    return user.defaultCashboxId;
+  }
+  if (branch?.defaultCashboxId && allowed.some((c) => c.id === branch.defaultCashboxId)) {
+    return branch.defaultCashboxId;
+  }
+  return allowed.find((c) => c.isPrimary)?.id || allowed[0]?.id || '';
+}
+
+export function resolveDefaultWarehouseId(
+  warehouses: Array<{ id: string; branchId: string; isPrimary?: boolean; assignedUserIds?: string[] }>,
+  branch: { id: string; defaultWarehouseId?: string } | null | undefined,
+  user: Pick<UserAccount, 'id' | 'role' | 'allowedWarehouseIds' | 'defaultWarehouseId'> | null | undefined
+): string {
+  const branchWhs = branch ? warehouses.filter((w) => w.branchId === branch.id) : warehouses;
+  const allowed = filterWarehousesForUser(branchWhs, user);
+  if (user?.defaultWarehouseId && allowed.some((w) => w.id === user.defaultWarehouseId)) {
+    return user.defaultWarehouseId;
+  }
+  if (branch?.defaultWarehouseId && allowed.some((w) => w.id === branch.defaultWarehouseId)) {
+    return branch.defaultWarehouseId;
+  }
+  return allowed.find((w) => w.isPrimary)?.id || allowed[0]?.id || '';
+}
+
+// ============================================================================
+// 5. SAFE SEQUENTIAL AUTO-RENUMBERING AFTER DELETE (UNSYNCED & UNLOCKED ONLY)
+// ============================================================================
+
+/**
+ * يعيد ترتيب أرقام الفواتير المحلية غير المتزامنة وغير المقفلة تسلسلياً بعد حذف فاتورة.
+ * ضوابط الأمان المحاسبي الصارمة:
+ * - لا يُمسّ أي مستند متزامن سحابياً (`isSynced === true`).
+ * - لا يُمسّ أي مستند يقع في فترة محاسبية مقفلة (`date <= lockedUntilDate`).
+ * - يُبقي بادئة الفرع ونطاق ترقيمه كما هي، ويحدّث مراجع قيود اليومية وحركة الصنف تلقائياً.
+ */
+export function renumberInvoicesAfterDelete<
+  TJe extends { referenceType?: string; referenceId?: string; referenceNumber?: string; description?: string },
+  TLed extends { referenceNumber?: string; branchId: string },
+>(params: {
+  invoices: Invoice[];
+  deletedInvoice: Invoice;
+  config: SmartNumberingConfig;
+  branch?: Branch | null;
+  branches?: Branch[];
+  branchIndex?: number;
+  lockedUntilDate?: string;
+  journalEntries?: TJe[];
+  productLedger?: TLed[];
+}): {
+  invoices: Invoice[];
+  journalEntries: TJe[];
+  productLedger: TLed[];
+  renumberedMap: Record<string, string>; // oldNumber -> newNumber
+  renumberedCount: number;
+} {
+  const {
+    invoices,
+    deletedInvoice,
+    config,
+    branch,
+    branches,
+    branchIndex = 1,
+    lockedUntilDate,
+    journalEntries = [],
+    productLedger = [],
+  } = params;
+
+  const docKey: NumberingDocKey = deletedInvoice.type;
+  const rule: DocNumberingRule = config[docKey] ?? getDefaultSmartNumbering()[docKey]!;
+  const isLocked = (dateStr: string) => Boolean(lockedUntilDate && dateStr <= lockedUntilDate);
+  const targetYear = deletedInvoice.date.slice(0, 4);
+  const samePeriod = (inv: Invoice) =>
+    rule.resetYearly === false || inv.date.slice(0, 4) === targetYear;
+  const isSimpleSequential =
+    config.presetId === 'simple_sequential' ||
+    (!rule.includeBranchCode && !rule.prefix.trim() && rule.yearFormat === 'none');
+  const useGlobalBranchSeq =
+    Boolean(rule.includeBranchCode) &&
+    !rule.includeGroupCode &&
+    config.globalSequenceAcrossBranches !== false &&
+    !isSimpleSequential;
+
+  const resolveBr = (bId: string) => {
+    if (branches && branches.length > 0) {
+      const idx = branches.findIndex((b) => b.id === bId);
+      if (idx >= 0) return { br: branches[idx], idx: idx + 1 };
+    }
+    return { br: bId === deletedInvoice.branchId ? branch ?? null : null, idx: branchIndex };
+  };
+
+  const extractSeq = (code: string): number | null => {
+    const m = code.trim().match(/(\d+)$/);
+    if (!m || !m[1]) return null;
+    const n = parseInt(m[1], 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
+  // Protected (synced or locked) invoices keep their numbers forever
+  const protectedCodes = new Set<string>();
+  const protectedSeqs = new Set<number>();
+  const eligible: Invoice[] = [];
+  for (const inv of invoices) {
+    if (inv.id === deletedInvoice.id) continue;
+    const branchMatch = useGlobalBranchSeq ? true : inv.branchId === deletedInvoice.branchId;
+    if (!branchMatch || inv.type !== deletedInvoice.type || !samePeriod(inv)) {
+      continue;
+    }
+    if (inv.isSynced || isLocked(inv.date)) {
+      protectedCodes.add(inv.invoiceNumber.trim().toUpperCase());
+      if (useGlobalBranchSeq) {
+        const s = extractSeq(inv.invoiceNumber);
+        if (s !== null) protectedSeqs.add(s);
+      }
+    } else {
+      eligible.push(inv);
+    }
+  }
+
+  // Sort eligible chronologically so sequence order is strictly ascending
+  eligible.sort((a, b) => {
+    const dc = a.date.localeCompare(b.date);
+    if (dc !== 0) return dc;
+    return (a.createdAt || a.id).localeCompare(b.createdAt || b.id);
+  });
+
+  const branchOverride = !useGlobalBranchSeq && branch ? rule.branchStartOverrides?.[branch.id] : undefined;
+  const branchRangeStart =
+    !useGlobalBranchSeq && !isSimpleSequential && branch && typeof branch.docNumberRangeStart === 'number' && branch.docNumberRangeStart > 0
+      ? branch.docNumberRangeStart
+      : undefined;
+  let seq = Math.max(1, branchOverride ?? branchRangeStart ?? rule.startAt ?? 1);
+
+  const used = new Set<string>(protectedCodes);
+  const newNumberById = new Map<string, string>();
+  const renumberedMap: Record<string, string> = {};
+
+  for (const inv of eligible) {
+    const brMeta = resolveBr(inv.branchId);
+    let candidate = '';
+    while (true) {
+      if (useGlobalBranchSeq && protectedSeqs.has(seq)) {
+        seq++;
+        continue;
+      }
+      candidate = formatSmartCode({
+        rule,
+        sequence: seq,
+        config,
+        branch: brMeta.br,
+        branchIndex: brMeta.idx,
+        dateIso: inv.date,
+      });
+      if (useGlobalBranchSeq) protectedSeqs.add(seq);
+      seq++;
+      if (!used.has(candidate.toUpperCase())) break;
+    }
+    used.add(candidate.toUpperCase());
+    newNumberById.set(inv.id, candidate);
+    if (candidate !== inv.invoiceNumber) {
+      renumberedMap[inv.invoiceNumber] = candidate;
+    }
+  }
+
+  const renumberedCount = Object.keys(renumberedMap).length;
+  if (renumberedCount === 0) {
+    return {
+      invoices: invoices.filter((i) => i.id !== deletedInvoice.id),
+      journalEntries,
+      productLedger,
+      renumberedMap,
+      renumberedCount: 0,
+    };
+  }
+
+  const nextInvoices = invoices
+    .filter((i) => i.id !== deletedInvoice.id)
+    .map((inv) => {
+      const nextNo = newNumberById.get(inv.id);
+      if (!nextNo || nextNo === inv.invoiceNumber) return inv;
+      return { ...inv, invoiceNumber: nextNo };
+    });
+
+  const nextJournals = journalEntries.map((je) => {
+    if (je.referenceType !== 'invoice' || !je.referenceId) return je;
+    const nextNo = newNumberById.get(je.referenceId);
+    if (!nextNo || je.referenceNumber === nextNo) return je;
+    const oldNo = je.referenceNumber || '';
+    return {
+      ...je,
+      referenceNumber: nextNo,
+      description: oldNo && je.description ? je.description.replace(oldNo, nextNo) : je.description,
+    };
+  });
+
+  const nextLedger = productLedger.map((led) => {
+    if ((!useGlobalBranchSeq && led.branchId !== deletedInvoice.branchId) || !led.referenceNumber) return led;
+    const mapped = renumberedMap[led.referenceNumber];
+    if (!mapped) return led;
+    return { ...led, referenceNumber: mapped };
+  });
+
+  return {
+    invoices: nextInvoices,
+    journalEntries: nextJournals,
+    productLedger: nextLedger,
+    renumberedMap,
+    renumberedCount,
+  };
+}
+
+/**
+ * يعيد ترتيب أرقام السندات المالية المحلية غير المتزامنة وغير المقفلة تسلسلياً بعد حذف سند.
+ * يحترم نفس ضوابط الأمان الصارمة (لا يمس السندات المتزامنة أو المقفلة).
+ */
+export function renumberVouchersAfterDelete<
+  TJe extends { referenceType?: string; referenceId?: string; referenceNumber?: string; description?: string },
+>(params: {
+  vouchers: Voucher[];
+  deletedVoucher: Voucher;
+  config: SmartNumberingConfig;
+  branch?: Branch | null;
+  branches?: Branch[];
+  branchIndex?: number;
+  lockedUntilDate?: string;
+  journalEntries?: TJe[];
+}): {
+  vouchers: Voucher[];
+  journalEntries: TJe[];
+  renumberedMap: Record<string, string>;
+  renumberedCount: number;
+} {
+  const {
+    vouchers,
+    deletedVoucher,
+    config,
+    branch,
+    branches,
+    branchIndex = 1,
+    lockedUntilDate,
+    journalEntries = [],
+  } = params;
+
+  const docKey: NumberingDocKey = deletedVoucher.type;
+  const rule: DocNumberingRule = config[docKey] ?? getDefaultSmartNumbering()[docKey] ?? config.receipt_customer;
+  const isLocked = (dateStr: string) => Boolean(lockedUntilDate && dateStr <= lockedUntilDate);
+  const targetYear = deletedVoucher.date.slice(0, 4);
+  const samePeriod = (v: Voucher) =>
+    rule.resetYearly === false || v.date.slice(0, 4) === targetYear;
+  const isSimpleSequential =
+    config.presetId === 'simple_sequential' ||
+    (!rule.includeBranchCode && !rule.prefix.trim() && rule.yearFormat === 'none');
+  const useGlobalBranchSeq =
+    Boolean(rule.includeBranchCode) &&
+    !rule.includeGroupCode &&
+    config.globalSequenceAcrossBranches !== false &&
+    !isSimpleSequential;
+
+  const resolveBr = (bId: string) => {
+    if (branches && branches.length > 0) {
+      const idx = branches.findIndex((b) => b.id === bId);
+      if (idx >= 0) return { br: branches[idx], idx: idx + 1 };
+    }
+    return { br: bId === deletedVoucher.branchId ? branch ?? null : null, idx: branchIndex };
+  };
+
+  const extractSeq = (code: string): number | null => {
+    const m = code.trim().match(/(\d+)$/);
+    if (!m || !m[1]) return null;
+    const n = parseInt(m[1], 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
+  const protectedCodes = new Set<string>();
+  const protectedSeqs = new Set<number>();
+  const eligible: Voucher[] = [];
+  for (const v of vouchers) {
+    if (v.id === deletedVoucher.id) continue;
+    const branchMatch = useGlobalBranchSeq ? true : v.branchId === deletedVoucher.branchId;
+    if (!branchMatch || v.type !== deletedVoucher.type || !samePeriod(v)) {
+      continue;
+    }
+    if (v.isSynced || isLocked(v.date)) {
+      protectedCodes.add(v.voucherNumber.trim().toUpperCase());
+      if (useGlobalBranchSeq) {
+        const s = extractSeq(v.voucherNumber);
+        if (s !== null) protectedSeqs.add(s);
+      }
+    } else {
+      eligible.push(v);
+    }
+  }
+
+  eligible.sort((a, b) => {
+    const dc = a.date.localeCompare(b.date);
+    if (dc !== 0) return dc;
+    return (a.createdAt || a.id).localeCompare(b.createdAt || b.id);
+  });
+
+  const branchOverride = !useGlobalBranchSeq && branch ? rule.branchStartOverrides?.[branch.id] : undefined;
+  const branchRangeStart =
+    !useGlobalBranchSeq && !isSimpleSequential && branch && typeof branch.docNumberRangeStart === 'number' && branch.docNumberRangeStart > 0
+      ? branch.docNumberRangeStart
+      : undefined;
+  let seq = Math.max(1, branchOverride ?? branchRangeStart ?? rule.startAt ?? 1);
+
+  const used = new Set<string>(protectedCodes);
+  const newNumberById = new Map<string, string>();
+  const renumberedMap: Record<string, string> = {};
+
+  for (const v of eligible) {
+    const brMeta = resolveBr(v.branchId);
+    let candidate = '';
+    while (true) {
+      if (useGlobalBranchSeq && protectedSeqs.has(seq)) {
+        seq++;
+        continue;
+      }
+      candidate = formatSmartCode({
+        rule,
+        sequence: seq,
+        config,
+        branch: brMeta.br,
+        branchIndex: brMeta.idx,
+        dateIso: v.date,
+      });
+      if (useGlobalBranchSeq) protectedSeqs.add(seq);
+      seq++;
+      if (!used.has(candidate.toUpperCase())) break;
+    }
+    used.add(candidate.toUpperCase());
+    newNumberById.set(v.id, candidate);
+    if (candidate !== v.voucherNumber) {
+      renumberedMap[v.voucherNumber] = candidate;
+    }
+  }
+
+  const renumberedCount = Object.keys(renumberedMap).length;
+  if (renumberedCount === 0) {
+    return {
+      vouchers: vouchers.filter((x) => x.id !== deletedVoucher.id),
+      journalEntries,
+      renumberedMap,
+      renumberedCount: 0,
+    };
+  }
+
+  const nextVouchers = vouchers
+    .filter((x) => x.id !== deletedVoucher.id)
+    .map((v) => {
+      const nextNo = newNumberById.get(v.id);
+      if (!nextNo || nextNo === v.voucherNumber) return v;
+      return { ...v, voucherNumber: nextNo };
+    });
+
+  const nextJournals = journalEntries.map((je) => {
+    if ((je.referenceType !== 'voucher' && je.referenceType !== 'payroll') || !je.referenceId) return je;
+    const nextNo = newNumberById.get(je.referenceId);
+    if (!nextNo || je.referenceNumber === nextNo) return je;
+    const oldNo = je.referenceNumber || '';
+    return {
+      ...je,
+      referenceNumber: nextNo,
+      description: oldNo && je.description ? je.description.replace(oldNo, nextNo) : je.description,
+    };
+  });
+
+  return {
+    vouchers: nextVouchers,
+    journalEntries: nextJournals,
+    renumberedMap,
+    renumberedCount,
+  };
 }
 

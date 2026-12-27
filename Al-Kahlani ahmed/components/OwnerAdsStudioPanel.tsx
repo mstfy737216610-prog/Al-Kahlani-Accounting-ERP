@@ -25,22 +25,22 @@ const LEVEL_META: Record<
   promo: {
     label: 'عرض وخصم ترويجي',
     badgeClass: 'bg-amber-500/20 text-amber-300 border-amber-400/40',
-    previewClass: 'bg-gradient-to-l from-amber-600 via-emerald-700 to-slate-900 text-white border-amber-400/50',
+    previewClass: 'bg-slate-900 text-white border-amber-400/60',
   },
   info: {
     label: 'إعلان / تحديث جديد',
     badgeClass: 'bg-sky-500/20 text-sky-300 border-sky-400/40',
-    previewClass: 'bg-gradient-to-l from-sky-700 via-brand-700 to-slate-900 text-white border-sky-400/50',
+    previewClass: 'bg-slate-900 text-white border-sky-400/60',
   },
   warning: {
     label: 'تنبيه هام',
     badgeClass: 'bg-orange-500/20 text-orange-300 border-orange-400/40',
-    previewClass: 'bg-gradient-to-l from-amber-700 via-orange-700 to-slate-900 text-white border-orange-400/50',
+    previewClass: 'bg-slate-900 text-white border-orange-400/60',
   },
   urgent: {
     label: 'تعميم عاجل',
     badgeClass: 'bg-red-500/20 text-red-300 border-red-400/40',
-    previewClass: 'bg-gradient-to-l from-rose-700 via-red-800 to-slate-900 text-white border-rose-400/50',
+    previewClass: 'bg-rose-950 text-white border-rose-500/70',
   },
 };
 

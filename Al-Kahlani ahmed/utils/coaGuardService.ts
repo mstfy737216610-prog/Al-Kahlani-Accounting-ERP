@@ -265,7 +265,7 @@ export function validateCustomerSaveGuard(params: {
   phone?: string;
   branchId: string;
   customers: Customer[];
-}): { ok: boolean; error?: string } {
+}): { ok: boolean; error?: string; warning?: string } {
   const cleanName = normalizeArabicText(params.name || '');
   const cleanPhone = (params.phone || '').replace(/[^\d]/g, '');
   if (!cleanName) {
@@ -290,8 +290,8 @@ export function validateCustomerSaveGuard(params: {
     );
     if (dupPhone) {
       return {
-        ok: false,
-        error: `رقم الهاتف (${params.phone}) مسجل بالفعل للعميل «${dupPhone.name}» في هذا الفرع.`,
+        ok: true,
+        warning: `تنبيه: رقم الهاتف (${params.phone}) مشترك مع العميل «${dupPhone.name}» في هذا الفرع (شريك/قريب/ضامن).`,
       };
     }
   }

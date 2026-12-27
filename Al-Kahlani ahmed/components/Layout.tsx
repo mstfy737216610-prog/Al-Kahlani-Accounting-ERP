@@ -28,6 +28,7 @@ import {
   History,
   Home,
   LayoutDashboard,
+  Link2,
   LogOut,
   Map,
   MapPin,
@@ -62,12 +63,10 @@ import {
   getResolvedAlertSchedule,
   hasPermission,
 } from '../utils/erpHelpers';
-import { getConfiguredGuideUrl } from '../config/ownerConfig';
 import { filterActiveOwnerAds } from '../utils/cloudSyncService';
 import { getAndroidBridge, getLastExternalBackupIso, runDatabaseHealthCheck } from '../utils/databaseEngine';
 import { getUserAccessibleBranchIds, hasBranchPermission } from '../utils/rbacNumbering';
 import { GlobalSearchModal } from './GlobalSearchModal';
-import { VisualUserManualModal } from './VisualUserManualModal';
 import { QuickMenuModal } from './ui/QuickMenuModal';
 
 interface NavGroup {
@@ -127,6 +126,7 @@ const NAV_GROUPS: NavGroup[] = [
     title: 'التحويلات والفروع',
     items: [
       { id: 'transfers', label: 'التحويل بين الفروع', icon: ArrowLeftRight },
+      { id: 'definitions', label: 'التعريفات والربط', icon: Link2 },
       { id: 'admin', label: 'الفروع والمستخدمون', icon: Building2, adminOnly: true },
     ],
   },
@@ -157,6 +157,7 @@ const NAV_GROUPS: NavGroup[] = [
 
 const NAV_TITLES: Record<NavSection, string> = {
   dashboard: 'لوحة التحكم',
+  definitions: 'التعريفات والربط',
   sales: 'فواتير المبيعات',
   purchases: 'فواتير المشتريات',
   quotes: 'عروض الأسعار وطلبات الحجز',
@@ -220,7 +221,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [dismissedTickerIds, setDismissedTickerIds] = useState<string[]>([]);
   const [copiedPromoCode, setCopiedPromoCode] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [manualOpen, setManualOpen] = useState(false);
   const [openTabs, setOpenTabs] = useState<NavSection[]>(['dashboard']);
   const [navHistory, setNavHistory] = useState<NavSection[]>(['dashboard']);
   const [activeRibbonGroup, setActiveRibbonGroup] = useState<string>('العمليات اليومية');
@@ -300,10 +300,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const handleGoBack = (): boolean => {
     if (quickMenuOpen) {
       setQuickMenuOpen(false);
-      return true;
-    }
-    if (manualOpen) {
-      setManualOpen(false);
       return true;
     }
     if (searchOpen) {
@@ -852,9 +848,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
       data-testid="erp-desktop-shell"
       className="erp-desktop-shell min-h-screen w-full max-w-full overflow-x-clip flex flex-col"
     >
-      {/* Mobile Sidebar Drawer (for phones / Android APK) */}
+      {/* Main Navigation Drawer (Mobile + Desktop Main Menu button) */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex no-print">
+        <div className="fixed inset-0 z-50 flex no-print" data-testid="main-menu-drawer">
           <div className="w-72 max-w-[85vw] h-full shadow-2xl">{sidebarContent}</div>
           <button
             type="button"
@@ -1002,7 +998,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <img
                 src={logoSrc}
                 alt="شعار الكحلاني"
-                className="w-5 h-5 rounded-[2px] object-contain bg-white border border-[#7d9ec4] shrink-0"
+                className="w-6 h-6 rounded-[4px] object-cover bg-[#0B192C] border border-amber-400/50 shrink-0"
               />
             ) : (
               <span className="w-5 h-5 rounded-[3px] bg-[#0f3b6f] text-white text-[10px] font-display font-extrabold inline-flex items-center justify-center shrink-0">
@@ -1067,6 +1063,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
           {/* Right/Left Window Utility Controls */}
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="desktop-main-menu-btn"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="القائمة الرئيسية"
+              title="فتح القائمة الرئيسية لجميع أقسام النظام"
+              className="erp-btn h-6 px-2 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer border-[#0f3b6f]/50 bg-[#0f3b6f] text-white hover:bg-[#1b59a3]"
+            >
+              <Menu className="w-3.5 h-3.5" />
+              <span>القائمة الرئيسية</span>
+            </button>
             <button
               type="button"
               data-testid="desktop-quick-menu-btn"
@@ -1149,51 +1156,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </span>
               )}
             </button>
-
-            <button
-              type="button"
-              onClick={() => setManualOpen(true)}
-              data-testid="open-visual-manual-btn"
-              aria-label="الدليل الإرشادي المرئي"
-              title="الدليل الإرشادي المرئي بالرسوم التوضيحية"
-              className="erp-btn h-6 px-2 inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
-            >
-              <BookOpen className="w-3.5 h-3.5 text-[#1b59a3] dark:text-sky-400" />
-              <span className="hidden xl:inline">الدليل</span>
-            </button>
-
-            {(() => {
-              const guidePdfUrl = getConfiguredGuideUrl(
-                state.settings.guideUrl || state.ownerConfig.guideUrl
-              );
-              if (!guidePdfUrl) return null;
-              return (
-                <button
-                  type="button"
-                  data-testid="topbar-guide-pdf-btn"
-                  aria-label="دليل الاستخدام والتشغيل (PDF)"
-                  title="فتح دليل الاستخدام والتشغيل (PDF) خارجياً"
-                  onClick={() => {
-                    const b = getAndroidBridge();
-                    if (b?.openExternalUrl) {
-                      b.openExternalUrl(guidePdfUrl);
-                      return;
-                    }
-                    const a = document.createElement('a');
-                    a.href = guidePdfUrl;
-                    a.target = '_blank';
-                    a.rel = 'noopener noreferrer';
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                  }}
-                  className="erp-btn h-6 px-2 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer"
-                >
-                  <ExternalLink className="w-3 h-3 shrink-0" />
-                  <span className="hidden 2xl:inline">دليل PDF</span>
-                </button>
-              );
-            })()}
 
             <button
               type="button"
@@ -1793,7 +1755,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   data-testid="alerts-modal-mark-all-read-btn"
@@ -1801,35 +1763,37 @@ export function Layout({ children }: { children: React.ReactNode }) {
                     markAllNotificationsRead();
                     acknowledgeAlertsBadge();
                   }}
-                  className="inline-flex items-center gap-1 h-8 px-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
+                  aria-label="تحديد الكل كمقروء"
+                  className="inline-flex items-center gap-1 h-8 px-2.5 shrink-0 whitespace-nowrap border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
-                  <CheckCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  <CheckCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                   <span className="hidden sm:inline">تحديد الكل كمقروء</span>
                 </button>
                 <button
                   type="button"
                   onClick={sendOwnerWhatsAppSummary}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 sm:px-3 shrink-0 whitespace-nowrap bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>إرسال واتساب للمالك</span>
+                  <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">إرسال واتساب للمالك</span>
+                  <span className="sm:hidden">واتساب</span>
                 </button>
                 <button
                   type="button"
                   aria-label="إغلاق نافذة التنبيهات"
                   onClick={() => setAlertsModalOpen(false)}
-                  className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
+                  className="p-1.5 shrink-0 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
-            <div className="p-6 overflow-y-auto space-y-5">
+            <div className="p-4 sm:p-6 overflow-y-auto space-y-5">
               {/* Executive Severity Summary Bar */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <div className="p-2.5 rounded-[3px] border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-900">
-                  <div className="text-[10px] text-red-700 dark:text-red-300 font-semibold">تنبيهات حرجة</div>
+                  <div className="text-[11px] text-red-700 dark:text-red-300 font-semibold">تنبيهات حرجة</div>
                   <div className="text-base font-extrabold num text-red-800 dark:text-red-200">
                     {cashboxAlerts.filter((c) => c.kind === 'deficit').length +
                       urgentAppNotifications.length +
@@ -2539,7 +2503,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
 
       <GlobalSearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
-      <VisualUserManualModal open={manualOpen} onClose={() => setManualOpen(false)} />
       <QuickMenuModal open={quickMenuOpen} onClose={() => setQuickMenuOpen(false)} />
     </div>
   );

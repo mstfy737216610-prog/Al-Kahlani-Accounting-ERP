@@ -7,6 +7,7 @@ import {
   ClipboardCheck,
   Lock,
   PackageCheck,
+  Scale,
   Send,
   ShieldCheck,
   UserCheck,
@@ -15,15 +16,17 @@ import {
 import { useStore } from '../context/StoreContext';
 import { filterWarehousesForUser, hasBranchPermission } from '../utils/rbacNumbering';
 import { formatMoney, getItemWarehouseStock, roundMoney } from '../utils/rules';
+import { resolveStockTransferValue } from '../utils/interBranchLedger';
 import { AutocompleteSelect } from './ui/AutocompleteSelect';
 import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
+import { InterBranchCurrentAccountPanel } from './InterBranchCurrentAccountPanel';
 import {
   isDateInRange,
   type DateRangePreset,
 } from '../utils/dateFilterHelpers';
 
-export type TransfersTab = 'stock' | 'requests' | 'cash' | 'reconciliations' | 'customer';
+export type TransfersTab = 'stock' | 'requests' | 'cash' | 'reconciliations' | 'customer' | 'current_account';
 
 export function TransfersView({
   initialTab = 'stock',
@@ -55,6 +58,8 @@ export function TransfersView({
     decideBranchApproval,
     createDailyShiftClosing,
     transferCustomer,
+    receiveCustomerTransfer,
+    cancelCustomerTransfer,
     deepLink,
     clearDeepLink,
     pushToast,
@@ -75,7 +80,8 @@ export function TransfersView({
         deepLink.tab === 'requests' ||
         deepLink.tab === 'cash' ||
         deepLink.tab === 'reconciliations' ||
-        deepLink.tab === 'customer')
+        deepLink.tab === 'customer' ||
+        deepLink.tab === 'current_account')
     ) {
       setTab(deepLink.tab);
     }
@@ -93,6 +99,8 @@ export function TransfersView({
   const [itemId, setItemId] = useState('');
   const [transferUnitName, setTransferUnitName] = useState('');
   const [quantity, setQuantity] = useState('1');
+  const [transferPrice, setTransferPrice] = useState('');
+  const [stockCurrency, setStockCurrency] = useState(symbol);
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
 
@@ -102,6 +110,7 @@ export function TransfersView({
   const [cashToBranchId, setCashToBranchId] = useState('');
   const [toCashboxId, setToCashboxId] = useState('');
   const [cashAmount, setCashAmount] = useState('');
+  const [cashCurrency, setCashCurrency] = useState(symbol);
   const [cashNotes, setCashNotes] = useState('');
   const [requireCashApproval, setRequireCashApproval] = useState(false);
   const [cashError, setCashError] = useState('');
@@ -309,6 +318,10 @@ export function TransfersView({
         ? `[${rawQty} ${effUnit} = ${baseQty} ${pickedItem.unit}]`
         : '';
     const mergedNotes = [notes.trim(), unitNote].filter(Boolean).join(' ');
+    const parsedTransferPrice =
+      transferPrice.trim() !== '' && Number.isFinite(Number(transferPrice)) && Number(transferPrice) >= 0
+        ? roundMoney(Number(transferPrice))
+        : pickedItem?.costPrice;
     const res = createStockTransfer({
       date,
       fromWarehouseId: fromWhId,
@@ -316,6 +329,8 @@ export function TransfersView({
       toWarehouseId: toWhId,
       itemId,
       quantity: baseQty,
+      transferPrice: parsedTransferPrice,
+      currency: stockCurrency || symbol,
       notes: mergedNotes,
     });
     if (!res.ok) {
@@ -325,6 +340,7 @@ export function TransfersView({
     setItemId('');
     setTransferUnitName('');
     setQuantity('1');
+    setTransferPrice('');
     setNotes('');
   };
 
@@ -337,6 +353,7 @@ export function TransfersView({
       toBranchId: cashToBranchId,
       toCashboxId,
       amount: Number(cashAmount),
+      currency: cashCurrency || symbol,
       notes: cashNotes,
       requireApproval: requireCashApproval,
     });
@@ -501,7 +518,24 @@ export function TransfersView({
           >
             نقل حساب عميل
           </button>
+          <button
+            type="button"
+            data-testid="tab-inter-branch-ledger"
+            onClick={() => setTab('current_account')}
+            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap inline-flex items-center gap-1 ${
+              tab === 'current_account'
+                ? 'bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-300 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <Scale className="w-3.5 h-3.5" />
+            <span>جاري الفروع والكشوفات</span>
+          </button>
         </div>
+      )}
+
+      {tab === 'current_account' && (
+        <InterBranchCurrentAccountPanel fromDate={fromDate} toDate={toDate} />
       )}
 
       {tab === 'stock' && (
@@ -612,6 +646,7 @@ export function TransfersView({
                         setItemId(id);
                         const next = sourceItems.find((i) => i.id === id);
                         setTransferUnitName(next?.unit || '');
+                        setTransferPrice(next ? String(next.costPrice) : '');
                       }}
                       required
                       className="md:col-span-4"
@@ -677,23 +712,65 @@ export function TransfersView({
                       </button>
                     </div>
                   </div>
-                  {pickedItem && (
-                    <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold">
-                      <span className="text-slate-600 dark:text-slate-300">
-                        المتاح بالمصدر: <strong className="num">{availBase} {pickedItem.unit}</strong>
-                        {pf > 1 && (
-                          <span className="text-emerald-700 dark:text-emerald-400 mr-1">
-                            ({roundMoney(availBase / pf)} {effUnit})
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end pt-1">
+                    <div className="md:col-span-3">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        سعر التحويل ({stockCurrency || symbol}) — للوحدة الأساسية
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        data-testid="stock-transfer-price-input"
+                        value={transferPrice}
+                        onChange={(e) => setTransferPrice(e.target.value)}
+                        placeholder={pickedItem ? String(pickedItem.costPrice) : '0'}
+                        className="w-full h-9 px-3 text-xs num font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        العملة
+                      </label>
+                      <select
+                        value={stockCurrency}
+                        onChange={(e) => setStockCurrency(e.target.value)}
+                        className="w-full h-9 px-2 text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                      >
+                        <option value={symbol}>{symbol}</option>
+                        {symbol !== 'USD' && <option value="USD">USD</option>}
+                        {symbol !== 'SAR' && <option value="SAR">SAR</option>}
+                      </select>
+                    </div>
+                    <div className="md:col-span-7 flex flex-wrap items-center gap-3 text-[11px] font-semibold pb-2">
+                      {pickedItem && (
+                        <>
+                          <span className="text-slate-600 dark:text-slate-300">
+                            المتاح بالمصدر: <strong className="num">{availBase} {pickedItem.unit}</strong>
+                            {pf > 1 && (
+                              <span className="text-emerald-700 dark:text-emerald-400 mr-1">
+                                ({roundMoney(availBase / pf)} {effUnit})
+                              </span>
+                            )}
                           </span>
-                        )}
-                      </span>
-                      {pf > 1 && (
-                        <span className="text-emerald-700 dark:text-emerald-400">
-                          الكمية الأساسية المنقولة: <strong className="num">{baseQty} {pickedItem.unit}</strong>
-                        </span>
+                          <span className="text-sky-700 dark:text-sky-300">
+                            قيمة النقل البينية:{' '}
+                            <strong className="num">
+                              {formatMoney(
+                                roundMoney(
+                                  baseQty *
+                                    (transferPrice.trim() !== '' && Number.isFinite(Number(transferPrice))
+                                      ? Number(transferPrice)
+                                      : pickedItem.costPrice)
+                                ),
+                                stockCurrency || symbol
+                              )}
+                            </strong>
+                          </span>
+                        </>
                       )}
                     </div>
-                  )}
+                  </div>
                 </div>
               );
             })()}
@@ -722,6 +799,7 @@ export function TransfersView({
                     <th className="text-right py-2.5 px-4 font-medium">إلى فرع</th>
                     <th className="text-right py-2.5 px-4 font-medium">الصنف</th>
                     <th className="text-left py-2.5 px-4 font-medium">الكمية</th>
+                    <th className="text-left py-2.5 px-4 font-medium">قيمة النقل</th>
                     <th className="text-right py-2.5 px-4 font-medium">الحالة</th>
                     <th className="text-center py-2.5 px-4 font-medium">إجراء</th>
                   </tr>
@@ -730,6 +808,8 @@ export function TransfersView({
                   {visibleStockTransfers.map((tr) => {
                     const fromB = state.branches.find((b) => b.id === tr.fromBranchId)?.name;
                     const toB = state.branches.find((b) => b.id === tr.toBranchId)?.name;
+                    const val = resolveStockTransferValue(tr);
+                    const trCur = tr.currency || symbol;
                     const canReceive =
                       tr.status === 'pending' &&
                       (currentUser.role === 'admin' || currentUser.branchId === tr.toBranchId);
@@ -750,6 +830,9 @@ export function TransfersView({
                         <td className="py-2.5 px-4 font-medium">{tr.itemName}</td>
                         <td className="py-2.5 px-4 text-left num font-semibold">
                           {tr.quantity} {tr.unit}
+                        </td>
+                        <td className="py-2.5 px-4 text-left num font-semibold text-sky-700 dark:text-sky-300">
+                          {formatMoney(val.totalValue, trCur)}
                         </td>
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           {tr.status === 'pending' && (
@@ -1514,9 +1597,9 @@ export function TransfersView({
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-              <div className="md:col-span-3">
+              <div className="md:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  المبلغ المحوّل ({symbol})
+                  المبلغ المحوّل
                 </label>
                 <input
                   type="number"
@@ -1529,7 +1612,21 @@ export function TransfersView({
                   className="w-full h-10 px-3 text-sm num bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
               </div>
-              <div className="md:col-span-4">
+              <div className="md:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  العملة
+                </label>
+                <select
+                  value={cashCurrency}
+                  onChange={(e) => setCashCurrency(e.target.value)}
+                  className="w-full h-10 px-2 text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value={symbol}>{symbol}</option>
+                  {symbol !== 'USD' && <option value="USD">USD</option>}
+                  {symbol !== 'SAR' && <option value="SAR">SAR</option>}
+                </select>
+              </div>
+              <div className="md:col-span-3">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   ملاحظات الحوالة النقدية
                 </label>
@@ -2084,32 +2181,87 @@ export function TransfersView({
                   <th className="text-right py-2.5 px-4 font-medium">من فرع</th>
                   <th className="text-right py-2.5 px-4 font-medium">إلى فرع</th>
                   <th className="text-left py-2.5 px-4 font-medium">الرصيد المنقول</th>
+                  <th className="text-right py-2.5 px-4 font-medium">الحالة</th>
+                  <th className="text-center py-2.5 px-4 font-medium">إجراء</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {state.customerTransfers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-400">
+                    <td colSpan={8} className="py-8 text-center text-slate-400">
                       لا توجد عمليات نقل عملاء مسجلة بعد.
                     </td>
                   </tr>
                 ) : (
-                  state.customerTransfers.map((ct) => (
-                    <tr key={ct.id}>
-                      <td className="py-2.5 px-4 font-mono">{ct.transferNumber}</td>
-                      <td className="py-2.5 px-4 num">{ct.date}</td>
-                      <td className="py-2.5 px-4 font-medium">{ct.customerName}</td>
-                      <td className="py-2.5 px-4">
-                        {state.branches.find((b) => b.id === ct.fromBranchId)?.name}
-                      </td>
-                      <td className="py-2.5 px-4">
-                        {state.branches.find((b) => b.id === ct.toBranchId)?.name}
-                      </td>
-                      <td className="py-2.5 px-4 text-left num font-semibold">
-                        {formatMoney(ct.transferredBalance, symbol)}
-                      </td>
-                    </tr>
-                  ))
+                  state.customerTransfers.map((ct) => {
+                    const effStatus = ct.status ?? 'received';
+                    const canReceive =
+                      effStatus === 'pending' &&
+                      (currentUser.role === 'admin' || currentUser.branchId === ct.toBranchId);
+                    const canCancel =
+                      effStatus !== 'cancelled' &&
+                      currentUser.role !== 'junior' &&
+                      (effStatus === 'pending' || currentUser.role === 'admin');
+                    return (
+                      <tr key={ct.id}>
+                        <td className="py-2.5 px-4 font-mono">{ct.transferNumber}</td>
+                        <td className="py-2.5 px-4 num">{ct.date}</td>
+                        <td className="py-2.5 px-4 font-medium">{ct.customerName}</td>
+                        <td className="py-2.5 px-4">
+                          {state.branches.find((b) => b.id === ct.fromBranchId)?.name}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          {state.branches.find((b) => b.id === ct.toBranchId)?.name}
+                        </td>
+                        <td className="py-2.5 px-4 text-left num font-semibold">
+                          {formatMoney(ct.transferredBalance, ct.currency || symbol)}
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          {effStatus === 'pending' && (
+                            <span className="text-amber-700 dark:text-amber-400 font-semibold">قيد الانتظار</span>
+                          )}
+                          {effStatus === 'received' && (
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                              معتمد{ct.receivedByName ? ` (${ct.receivedByName})` : ''}
+                            </span>
+                          )}
+                          {effStatus === 'cancelled' && (
+                            <span className="text-slate-400">ملغى</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <div className="flex items-center justify-center gap-2">
+                            {canReceive && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const res = receiveCustomerTransfer(ct.id);
+                                  if (!res.ok && res.error) pushToast('error', res.error);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer whitespace-nowrap"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>تأكيد الاستلام</span>
+                              </button>
+                            )}
+                            {canCancel && (
+                              <button
+                                type="button"
+                                title={effStatus === 'received' ? 'إلغاء وعكس جاري الفروع' : 'إلغاء الطلب'}
+                                onClick={() => {
+                                  const res = cancelCustomerTransfer(ct.id);
+                                  if (!res.ok && res.error) pushToast('error', res.error);
+                                }}
+                                className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                              >
+                                <XCircle className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

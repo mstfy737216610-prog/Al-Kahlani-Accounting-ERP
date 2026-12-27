@@ -295,3 +295,97 @@ export function filterItemStocksForBranch(
     stockByWarehouse: scopedStock,
   };
 }
+
+/**
+ * بناء الدليل العام الموحد للأصناف للعرض داخل فرع محدد:
+ * - تُظهر جميع أسماء الأصناف غير المؤرشفة المعرّفة في أي فرع أو في الدليل المركزي.
+ * - تفضّل سجل الفرع الحالي إن وجد (للحفاظ على كميات وأسعار الفرع).
+ * - بالنسبة للأصناف المعرّفة في فروع أخرى فقط: تُعرض بالاسم والوحدات مع كمية صفر (stockByWarehouse: {})
+ *   فلا تتسرب كميات أو أرصدة الفروع الأخرى لأي مستخدم غير أدمن.
+ */
+export function buildGlobalCatalogItemsForBranch(params: {
+  items: InventoryItem[];
+  masterItems?: MasterCatalogItem[];
+  branchId: string;
+  branchWarehouseIds: Set<string>;
+  role?: UserRole | null;
+  includeArchived?: boolean;
+}): InventoryItem[] {
+  const {
+    items,
+    masterItems = [],
+    branchId,
+    branchWarehouseIds,
+    role,
+    includeArchived = false,
+  } = params;
+
+  const isArchivedItem = (it: InventoryItem) =>
+    Boolean((it as InventoryItem & { isArchived?: boolean }).isArchived);
+
+  const byKey = new Map<string, InventoryItem>();
+
+  // 1) Start with current branch's own items (preserving exact local prices & stock)
+  for (const it of items) {
+    if (!it || it.branchId !== branchId) continue;
+    if (!includeArchived && isArchivedItem(it)) continue;
+    const key = (it.globalId || it.code || it.id).trim();
+    if (!key) continue;
+    byKey.set(key, filterItemStocksForBranch(it, branchWarehouseIds, role));
+  }
+
+  // 2) Add any unique items defined in other branches, strictly stripping other branches' stock
+  for (const it of items) {
+    if (!it || it.branchId === branchId) continue;
+    if (!includeArchived && isArchivedItem(it)) continue;
+    const key = (it.globalId || it.code || it.id).trim();
+    if (!key || byKey.has(key)) continue;
+    byKey.set(key, {
+      ...it,
+      stockByWarehouse: role === 'admin' ? { ...(it.stockByWarehouse || {}) } : {},
+      // Note: branch users can view name/units/reference sell price, never other branches' warehouse stock
+      isCatalogReferenceOnly: role !== 'admin',
+    } as InventoryItem);
+  }
+
+  // 3) Include any master catalog entries not yet materialized in any branch
+  for (const m of masterItems) {
+    if (!m) continue;
+    if (!includeArchived && m.isArchived) continue;
+    const key = (m.globalId || m.code || '').trim();
+    if (!key || byKey.has(key)) continue;
+    byKey.set(key, {
+      id: `cat-${m.globalId}`,
+      globalId: m.globalId,
+      userId: m.userId,
+      code: m.code,
+      barcode: m.barcode,
+      branchId,
+      name: m.name,
+      activeIngredient: m.activeIngredient,
+      unit: m.unit,
+      itemType: m.itemType,
+      costPrice: 0,
+      sellPrice: typeof m.unifiedSellPrice === 'number' ? m.unifiedSellPrice : 0,
+      reorderLevel: 0,
+      specialGroupId: m.specialGroupId ?? null,
+      extraUnits: (m.extraUnits || []).map((u) => ({
+        id: u.id,
+        unitName: u.unitName,
+        barcode: u.barcode,
+        packFactor: u.packFactor,
+        sellPrice:
+          typeof m.unifiedSellPrice === 'number'
+            ? Number((m.unifiedSellPrice * u.packFactor).toFixed(2))
+            : 0,
+      })),
+      stockByWarehouse: {},
+      isArchived: m.isArchived,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+    } as InventoryItem);
+  }
+
+  return Array.from(byKey.values());
+}
+

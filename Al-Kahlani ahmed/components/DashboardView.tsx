@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
+  Banknote,
   BarChart3,
   BellRing,
   BookOpen,
@@ -8,15 +9,19 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  CreditCard,
   Eye,
   EyeOff,
   FileMinus,
   FilePlus,
   FileText,
   GitMerge,
+  Link2,
   Map,
   MapPin,
+  MessageSquare,
   Package,
+  Pin,
   Plus,
   Receipt,
   RotateCcw,
@@ -47,6 +52,12 @@ import {
   computeDashboardKpis,
   computeDashboardOperations,
 } from '../utils/dashboardSummary';
+import {
+  canUserAccessNavSection,
+  moveItemInOrder,
+  resolveUserDashboardLayout,
+  toggleSectionInOrder,
+} from '../utils/dashboardLayout';
 
 
 export function DashboardView() {
@@ -65,6 +76,9 @@ export function DashboardView() {
   } = useStore();
 
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [newBtnLabel, setNewBtnLabel] = useState('');
+  const [newBtnNav, setNewBtnNav] = useState<NavSection>('sales');
+  const [newBtnColor, setNewBtnColor] = useState<'navy' | 'emerald' | 'blue' | 'amber' | 'rose' | 'slate'>('navy');
   const [hideFigures, setHideFigures] = useState(false);
   const [opsExpanded, setOpsExpanded] = useState(true);
   const [openDomains, setOpenDomains] = useState<Record<string, boolean>>({
@@ -368,6 +382,64 @@ export function DashboardView() {
       tone: 'text-blue-700 dark:text-blue-400',
     },
     {
+      id: 'definitions',
+      label: 'التعريفات والربط',
+      shortLabel: 'التعريفات',
+      sub: 'الصناديق والمخازن والعملات والربط',
+      icon: Link2,
+      tone: 'text-[#154682] dark:text-sky-300',
+    },
+    {
+      id: 'warehouse_entries',
+      label: 'السندات المخزنية',
+      shortLabel: 'سندات مخزن',
+      sub: 'إدخال وتوريد وصرف المخازن',
+      icon: ClipboardList,
+      tone: 'text-cyan-700 dark:text-cyan-400',
+    },
+    {
+      id: 'finance_hub',
+      label: 'العملات والحوالات والشيكات',
+      shortLabel: 'المالية',
+      sub: 'أسعار الصرف والحوالات والشيكات',
+      icon: Banknote,
+      tone: 'text-emerald-700 dark:text-emerald-400',
+    },
+    {
+      id: 'workspace_hub',
+      label: 'المتابعة والمراسلة',
+      shortLabel: 'المراسلة',
+      sub: 'التذكيرات والمراسلات والشبكة',
+      icon: MessageSquare,
+      tone: 'text-indigo-700 dark:text-indigo-400',
+    },
+    {
+      id: 'alerts_center',
+      label: 'التنبيهات والتحصيل',
+      shortLabel: 'التنبيهات',
+      sub: 'الديون المتأخرة والنواقص والرقابة',
+      icon: BellRing,
+      tone: 'text-amber-700 dark:text-amber-400',
+    },
+    {
+      id: 'audit_log',
+      label: 'سجل الرقابة والتعديلات',
+      shortLabel: 'الرقابة',
+      sub: 'تتبع كل تعديل وحذف في النظام',
+      icon: ShieldAlert,
+      tone: 'text-rose-700 dark:text-rose-400',
+      adminOnly: true,
+    },
+    {
+      id: 'subscriptions',
+      label: 'الاشتراك والترخيص',
+      shortLabel: 'الاشتراك',
+      sub: 'خطة الاشتراك وحالة الترخيص',
+      icon: CreditCard,
+      tone: 'text-sky-700 dark:text-sky-400',
+      adminOnly: true,
+    },
+    {
       id: 'admin',
       label: 'الفروع والمستخدمون',
       shortLabel: 'الفروع',
@@ -385,20 +457,42 @@ export function DashboardView() {
       tone: 'text-slate-600 dark:text-slate-400',
     },
   ];
-  const availableQuickActions = allQuickActions.filter((a) => !a.adminOnly || currentUser.role === 'admin');
-  const selectedShortcutIds = state.settings.dashboardShortcutIds;
-  const quickActions =
-    selectedShortcutIds && selectedShortcutIds.length > 0
-      ? availableQuickActions.filter((a) => selectedShortcutIds.includes(a.id))
-      : availableQuickActions;
+  const availableQuickActions = allQuickActions.filter((a) =>
+    canUserAccessNavSection(currentUser, a.id)
+  );
+  const resolvedLayout = resolveUserDashboardLayout(state.settings, currentUser, 'desktop');
+  const quickActionById = new globalThis.Map(availableQuickActions.map((a) => [a.id, a]));
+  const quickActions = resolvedLayout.pinnedSections
+    .map((id) => quickActionById.get(id))
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const customButtons = resolvedLayout.customButtons;
+
+  const saveUserLayout = (
+    nextPinned: NavSection[],
+    nextCustom = customButtons
+  ) => {
+    updateSettings({
+      userDashboardLayouts: {
+        ...(state.settings.userDashboardLayouts || {}),
+        [currentUser.id]: {
+          pinnedSections: nextPinned,
+          customButtons: nextCustom,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    });
+  };
 
   const toggleShortcut = (id: NavSection) => {
-    const current =
-      selectedShortcutIds && selectedShortcutIds.length > 0
-        ? selectedShortcutIds
-        : availableQuickActions.map((a) => a.id);
-    const next = current.includes(id) ? current.filter((x) => x !== id) : [...current, id];
-    updateSettings({ dashboardShortcutIds: next.length > 0 ? next : [id] });
+    const next = toggleSectionInOrder(resolvedLayout.pinnedSections, id);
+    if (next.length === 0) return;
+    saveUserLayout(next, customButtons);
+  };
+
+  const moveShortcut = (id: NavSection, direction: 'up' | 'down') => {
+    const idx = resolvedLayout.pinnedSections.indexOf(id);
+    if (idx < 0) return;
+    saveUserLayout(moveItemInOrder(resolvedLayout.pinnedSections, idx, direction), customButtons);
   };
 
   const recentInvoices = scoped.invoices.slice(0, 6);
@@ -444,7 +538,7 @@ export function DashboardView() {
             <h2 className="text-sm font-display font-bold tracking-tight text-white">
               مرحباً، {currentUser.fullName}
             </h2>
-            <p className="text-[10px] text-blue-100/80 truncate">
+            <p className="text-[11px] text-blue-100/80 truncate">
               {state.settings.currency} ({symbol})
               {sarRate ? ` · ر.س ${sarRate.toLocaleString('en-US')}` : ''}
               {usdRate ? ` · $ ${usdRate.toLocaleString('en-US')}` : ''}
@@ -525,11 +619,14 @@ export function DashboardView() {
             </span>
             <button
               type="button"
+              data-testid="dashboard-customize-btn"
               onClick={() => setCustomizeOpen((v) => !v)}
-              className="erp-btn h-6 px-2 text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              className={`erp-btn h-6 px-2 text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                customizeOpen ? 'border-[#1b59a3] bg-[#dcebfa] dark:bg-slate-800' : ''
+              }`}
             >
-              <SlidersHorizontal className="w-3 h-3 text-brand-600 dark:text-sky-400" />
-              <span>تخصيص</span>
+              <Pin className="w-3 h-3 text-brand-600 dark:text-sky-400" />
+              <span>تثبيت / تخصيص</span>
             </button>
           </div>
         </div>
@@ -537,41 +634,170 @@ export function DashboardView() {
           <div className="px-2.5 py-2 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-bold text-[11px] text-slate-700 dark:text-slate-300">
-                اختر الأزرار الظاهرة:
+                تثبيت أو إخفاء وترتيب الأقسام الرئيسية (خاص بحسابك):
               </span>
-              <button
-                type="button"
-                onClick={() => updateSettings({ dashboardShortcutIds: [] })}
-                className="text-[10.5px] text-brand-600 dark:text-sky-400 hover:underline font-semibold cursor-pointer"
-              >
-                إظهار الكل
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    jumpToRecord({ nav: 'settings', tab: 'dashboard_layout' })
+                  }
+                  className="text-[10.5px] text-brand-700 dark:text-sky-400 hover:underline font-bold cursor-pointer"
+                >
+                  إدارة الترتيب الكاملة من الإعدادات ←
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    saveUserLayout(
+                      availableQuickActions.map((a) => a.id),
+                      customButtons
+                    )
+                  }
+                  className="text-[10.5px] text-slate-600 dark:text-slate-400 hover:underline font-semibold cursor-pointer"
+                >
+                  إظهار الكل
+                </button>
+              </div>
             </div>
             <div className="flex flex-wrap gap-1">
               {availableQuickActions.map((act) => {
-                const checked =
-                  !selectedShortcutIds ||
-                  selectedShortcutIds.length === 0 ||
-                  selectedShortcutIds.includes(act.id);
+                const checked = resolvedLayout.pinnedSections.includes(act.id);
+                const pos = resolvedLayout.pinnedSections.indexOf(act.id);
                 return (
-                  <label
+                  <div
                     key={act.id}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] cursor-pointer ${
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] ${
                       checked
                         ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-400 text-emerald-900 dark:text-emerald-200 font-semibold'
                         : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-500'
                     }`}
                   >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleShortcut(act.id)}
-                      className="accent-emerald-600"
-                    />
-                    <span>{act.label}</span>
-                  </label>
+                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleShortcut(act.id)}
+                        className="accent-emerald-600"
+                      />
+                      <span>{checked ? `${pos + 1}. ${act.label}` : act.label}</span>
+                    </label>
+                    {checked && (
+                      <span className="inline-flex items-center gap-0.5 mr-0.5">
+                        <button
+                          type="button"
+                          disabled={pos <= 0}
+                          onClick={() => moveShortcut(act.id, 'up')}
+                          title="تقديم"
+                          className="w-4 h-4 rounded hover:bg-emerald-200/70 dark:hover:bg-emerald-900 disabled:opacity-30 cursor-pointer"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pos >= resolvedLayout.pinnedSections.length - 1}
+                          onClick={() => moveShortcut(act.id, 'down')}
+                          title="تأخير"
+                          className="w-4 h-4 rounded hover:bg-emerald-200/70 dark:hover:bg-emerald-900 disabled:opacity-30 cursor-pointer"
+                        >
+                          ↓
+                        </button>
+                      </span>
+                    )}
+                  </div>
                 );
               })}
+            </div>
+
+            {/* Custom Quick-Action Buttons Creator */}
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+              <div className="font-bold text-[11px] text-slate-700 dark:text-slate-300">
+                إضافة زر اختصار مخصص للرئيسية:
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="custom-dashboard-btn-label"
+                  value={newBtnLabel}
+                  onChange={(e) => setNewBtnLabel(e.target.value)}
+                  placeholder="اسم الزر (مثال: مبيعات اليوم)"
+                  className="h-8 px-2.5 text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg min-w-[160px] flex-1"
+                />
+                <select
+                  aria-label="القسم المستهدف"
+                  value={newBtnNav}
+                  onChange={(e) => setNewBtnNav(e.target.value as NavSection)}
+                  className="h-8 px-2 text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  {availableQuickActions.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="لون الزر"
+                  value={newBtnColor}
+                  onChange={(e) =>
+                    setNewBtnColor(e.target.value as 'navy' | 'emerald' | 'blue' | 'amber' | 'rose' | 'slate')
+                  }
+                  className="h-8 px-2 text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="navy">كحلي</option>
+                  <option value="emerald">زمردي</option>
+                  <option value="blue">أزرق</option>
+                  <option value="amber">كهرماني</option>
+                  <option value="rose">قرمزي</option>
+                  <option value="slate">رمادي</option>
+                </select>
+                <button
+                  type="button"
+                  data-testid="custom-dashboard-btn-add"
+                  onClick={() => {
+                    const label = newBtnLabel.trim();
+                    if (!label) return;
+                    const next = [
+                      ...customButtons,
+                      {
+                        id: `cb-${Date.now().toString(36)}`,
+                        label,
+                        nav: newBtnNav,
+                        color: newBtnColor,
+                      },
+                    ];
+                    saveUserLayout(resolvedLayout.pinnedSections, next);
+                    setNewBtnLabel('');
+                  }}
+                  className="h-8 px-3 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  + إضافة زر
+                </button>
+              </div>
+              {customButtons.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pt-1">
+                  {customButtons.map((cb) => (
+                    <span
+                      key={cb.id}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10.5px] font-semibold"
+                    >
+                      <span>{cb.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`حذف ${cb.label}`}
+                        onClick={() =>
+                          saveUserLayout(
+                            resolvedLayout.pinnedSections,
+                            customButtons.filter((x) => x.id !== cb.id)
+                          )
+                        }
+                        className="text-rose-600 hover:text-rose-700 font-bold cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -590,7 +816,7 @@ export function DashboardView() {
                     <Icon className={`w-3.5 h-3.5 ${act.tone}`} />
                   </span>
                   {typeof act.count === 'number' && (
-                    <span className="absolute top-1 left-1.5 sm:static text-[9.5px] sm:text-[10.5px] font-mono font-bold num text-brand-700 dark:text-sky-300">
+                    <span className="absolute top-1 left-1.5 sm:static text-[11px] sm:text-[10.5px] font-mono font-bold num text-brand-700 dark:text-sky-300">
                       {act.count}
                     </span>
                   )}
@@ -600,11 +826,59 @@ export function DashboardView() {
                     <span className="sm:hidden">{act.shortLabel ?? act.label}</span>
                     <span className="hidden sm:inline">{act.label}</span>
                   </div>
-                  <div className="hidden sm:block text-[9.5px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  <div className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
                     {act.sub}
                   </div>
                 </div>
               </button>
+            );
+          })}
+          {customButtons.map((cb) => {
+            const colorClass =
+              cb.color === 'emerald'
+                ? 'border-emerald-300 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200'
+                : cb.color === 'blue'
+                  ? 'border-sky-300 bg-sky-50/70 text-sky-900 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200'
+                  : cb.color === 'amber'
+                    ? 'border-amber-300 bg-amber-50/70 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200'
+                    : cb.color === 'rose'
+                      ? 'border-rose-300 bg-rose-50/70 text-rose-900 dark:border-rose-800 dark:bg-rose-950/30 dark:text-rose-200'
+                      : cb.color === 'slate'
+                        ? 'border-slate-300 bg-slate-100/80 text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
+                        : 'border-brand-300 bg-brand-50/70 text-brand-900 dark:border-sky-800 dark:bg-slate-800 dark:text-sky-200';
+            return (
+              <div key={cb.id} className="relative">
+                <button
+                  type="button"
+                  data-testid={`custom-quick-btn-${cb.id}`}
+                  onClick={() =>
+                    cb.tab
+                      ? jumpToRecord({ nav: cb.nav, tab: cb.tab })
+                      : setActiveNav(cb.nav)
+                  }
+                  className={`w-full relative p-2 min-h-[60px] sm:min-h-[58px] rounded-lg border flex flex-col items-center justify-center gap-1 font-display font-bold text-[11px] hover:opacity-90 transition-opacity cursor-pointer ${colorClass}`}
+                >
+                  <span className="truncate w-full text-center">{cb.label}</span>
+                  <span className="text-[9.5px] opacity-75 truncate">
+                    {availableQuickActions.find((a) => a.id === cb.nav)?.shortLabel || 'اختصار مخصص'}
+                  </span>
+                </button>
+                {customizeOpen && (
+                  <button
+                    type="button"
+                    aria-label={`إلغاء تثبيت ${cb.label}`}
+                    onClick={() =>
+                      saveUserLayout(
+                        resolvedLayout.pinnedSections,
+                        customButtons.filter((x) => x.id !== cb.id)
+                      )
+                    }
+                    className="absolute -top-1.5 -left-1.5 w-5 h-5 rounded-full bg-rose-600 text-white text-[11px] font-bold flex items-center justify-center shadow cursor-pointer"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
@@ -622,7 +896,7 @@ export function DashboardView() {
             onClick={() => setActiveNav('inventory')}
             className="p-2 text-right hover:bg-sky-50/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
           >
-            <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 truncate">
+            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">
               قيمة المخزون
             </div>
             <div className="text-[13px] sm:text-sm font-mono font-extrabold num text-[#0f3b6f] dark:text-sky-300 truncate mt-0.5">
@@ -634,7 +908,7 @@ export function DashboardView() {
             onClick={() => setActiveNav('sales')}
             className="p-2 text-right hover:bg-emerald-50/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
           >
-            <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 truncate">
+            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">
               إجمالي المبيعات ({kpis.salesCount})
             </div>
             <div className="text-[13px] sm:text-sm font-mono font-extrabold num text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
@@ -646,7 +920,7 @@ export function DashboardView() {
             onClick={() => setActiveNav('purchases')}
             className="p-2 text-right hover:bg-blue-50/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
           >
-            <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 truncate">
+            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">
               إجمالي المشتريات ({kpis.purchasesCount})
             </div>
             <div className="text-[13px] sm:text-sm font-mono font-extrabold num text-rose-700 dark:text-rose-400 truncate mt-0.5">
@@ -658,7 +932,7 @@ export function DashboardView() {
             onClick={() => setActiveNav('reports')}
             className="p-2 text-right hover:bg-amber-50/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
           >
-            <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 truncate">
+            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate">
               نسبة المبيعات
             </div>
             <div className="flex items-center gap-2 mt-0.5">
@@ -738,7 +1012,7 @@ export function DashboardView() {
                   )}
                 </svg>
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-center leading-tight px-1">
-                  <span className="text-[9.5px] font-bold text-slate-500 dark:text-slate-400">قبض / صرف</span>
+                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">قبض / صرف</span>
                   <span className="text-[11px] font-mono font-extrabold num text-[#0c2747] dark:text-slate-100">
                     {hasCashActivity ? (hideFigures ? '••%' : `${donut.receiptsPercent}%`) : '0%'}
                   </span>
@@ -765,7 +1039,7 @@ export function DashboardView() {
                   </span>
                 </div>
                 <div className="pt-1 border-t border-slate-200 dark:border-slate-700 flex items-center justify-between gap-1.5">
-                  <span className="text-[10px] font-bold text-slate-500">الصافي</span>
+                  <span className="text-[11px] font-bold text-slate-500">الصافي</span>
                   <span
                     className={`font-mono font-extrabold num truncate ${
                       donut.netCashFlow >= 0
@@ -791,7 +1065,7 @@ export function DashboardView() {
                   <div className="flex items-center justify-between gap-1.5 text-[11px]">
                     <span className="font-bold text-[#0c2747] dark:text-slate-100 truncate">
                       {row.label}
-                      <span className="text-[10px] font-mono text-slate-400 mr-1">({row.count})</span>
+                      <span className="text-[11px] font-mono text-slate-400 mr-1">({row.count})</span>
                     </span>
                     <span className="font-mono font-bold num text-slate-800 dark:text-slate-200 shrink-0">
                       {fmtMoney(row.total)}
@@ -921,7 +1195,7 @@ export function DashboardView() {
                   <span className="text-[11.5px] font-display font-bold text-[#0c2747] dark:text-slate-100 truncate">
                     {dom.title}
                   </span>
-                  <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
                     ({dom.badge})
                   </span>
                 </span>
@@ -1000,7 +1274,7 @@ export function DashboardView() {
                 <span className="text-base font-mono font-bold num leading-tight text-slate-900 dark:text-slate-100">
                   {pendingExpenseApprovals}
                 </span>
-                <span className="hidden sm:inline text-[9.5px] text-slate-500 truncate">بانتظار الأدمن</span>
+                <span className="hidden sm:inline text-[11px] text-slate-500 truncate">بانتظار الأدمن</span>
               </div>
             </button>
 
@@ -1023,7 +1297,7 @@ export function DashboardView() {
                 <span className="text-base font-mono font-bold num leading-tight text-slate-900 dark:text-slate-100">
                   {laggingBranchCount}
                 </span>
-                <span className="hidden sm:inline text-[9.5px] text-slate-500 truncate">
+                <span className="hidden sm:inline text-[11px] text-slate-500 truncate">
                   {laggingBranchCount > 0 ? `${pendingSyncOutbox.length} بانتظار الرفع` : 'الكل متزامن'}
                 </span>
               </div>
@@ -1048,13 +1322,13 @@ export function DashboardView() {
                 <span className="text-base font-mono font-bold num leading-tight text-slate-900 dark:text-slate-100">
                   {openVariances}
                 </span>
-                <span className="hidden sm:inline text-[9.5px] text-slate-500 truncate">مراجعة وتحويلات</span>
+                <span className="hidden sm:inline text-[11px] text-slate-500 truncate">مراجعة وتحويلات</span>
               </div>
             </button>
 
             <button
               type="button"
-              onClick={() => setActiveNav('alerts_center')}
+              onClick={() => jumpToRecord({ nav: 'alerts_center', tab: 'overdue_customers' })}
               className={`erp-tile text-right p-2 flex flex-col justify-between gap-0.5 cursor-pointer ${
                 overdueCustomersCount > 0
                   ? '!bg-red-50/90 dark:!bg-red-950/35 !border-red-300 dark:!border-red-800'
@@ -1071,7 +1345,7 @@ export function DashboardView() {
                 <span className="text-base font-mono font-bold num leading-tight text-slate-900 dark:text-slate-100">
                   {overdueCustomersCount}
                 </span>
-                <span className="hidden sm:inline text-[9.5px] text-slate-500 truncate">تحصيل وكشوفات</span>
+                <span className="hidden sm:inline text-[11px] text-slate-500 truncate">تحصيل وكشوفات</span>
               </div>
             </button>
           </section>
@@ -1091,7 +1365,7 @@ export function DashboardView() {
                   <BellRing className="w-3.5 h-3.5 text-red-600" />
                   <span>التنبيهات والتحصيل ({alertTabCounts.all})</span>
                   {brokenPromisesCount > 0 && (
-                    <span className="px-1.5 py-0 rounded-[2px] bg-red-600 text-white text-[10px] font-bold">
+                    <span className="px-1.5 py-0 rounded-[2px] bg-red-600 text-white text-[11px] font-bold">
                       {brokenPromisesCount} وعد مُخلَف
                     </span>
                   )}

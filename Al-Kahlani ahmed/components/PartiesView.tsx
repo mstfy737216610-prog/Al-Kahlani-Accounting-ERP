@@ -25,6 +25,7 @@ import {
   buildSmsUrl,
   buildVisualBlockMessage,
   buildWhatsAppUrl,
+  formatTemplateMessage,
   getBranchPrintHeader,
   getResolvedMessaging,
   resolveMessagingBlocks,
@@ -863,7 +864,7 @@ export function PartiesView() {
               <span className="font-bold text-slate-600 dark:text-slate-300 shrink-0">
                 إجمالي المجموعات:
               </span>
-              {groupDebtSubtotals.slice(0, 8).map((g) => (
+              {groupDebtSubtotals.map((g) => (
                 <span
                   key={g.label}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
@@ -895,18 +896,20 @@ export function PartiesView() {
                 const canDeleteRow = hasBranchPermission(currentUser, c.branchId, 'canDelete');
                 const regName = state.regions.find((r) => r.id === c.regionId)?.name || 'بدون منطقة';
                 const cleanPhone = (c.phone || '').replace(/[^\d+]/g, '');
-                const smsHref = cleanPhone
-                  ? buildSmsUrl(
-                      c.phone,
-                      `السيد ${c.name}، رصيدكم الحالي لدى ${state.settings.companyName}: ${formatMoney(c.balance, symbol)}`
-                    )
-                  : '';
-                const waHref = cleanPhone
-                  ? buildWhatsAppUrl(
-                      c.phone,
-                      `السيد ${c.name}، رصيدكم الحالي لدى ${state.settings.companyName}: ${formatMoney(c.balance, symbol)}`
-                    )
-                  : '';
+                const msgCfg = getResolvedMessaging(state.settings);
+                const partyMsgBody = formatTemplateMessage(
+                  msgCfg.overdueTemplate ||
+                    'السيد {customer}، رصيدكم الحالي لدى {company}: {balance}.',
+                  {
+                    customer: c.name,
+                    company: state.settings.companyName,
+                    balance: formatMoney(c.balance, symbol),
+                    amount: formatMoney(c.balance, symbol),
+                    phone: state.settings.phone,
+                  }
+                );
+                const smsHref = cleanPhone ? buildSmsUrl(c.phone, partyMsgBody) : '';
+                const waHref = cleanPhone ? buildWhatsAppUrl(c.phone, partyMsgBody) : '';
                 const isDebitPositive = Number(c.balance || 0) > 0;
                 return (
                   <div key={c.id} className="bg-white dark:bg-slate-900 p-2.5 space-y-2 text-xs">
@@ -1080,7 +1083,7 @@ export function PartiesView() {
             {scopedCustomers.length > 0 && (
               <div
                 data-testid="parties-pinned-bottom-totals"
-                className="sticky bottom-13 z-20 bg-[#0f3b6f] text-white grid grid-cols-4 gap-1 px-2 py-1.5 text-center text-[10px] shadow-lg"
+                className="sticky bottom-13 z-20 bg-[#0f3b6f] text-white grid grid-cols-4 gap-1 px-2 py-1.5 text-center text-[11px] shadow-lg"
               >
                 <div>
                   <div className="text-blue-200">افتتاحي</div>
@@ -1180,7 +1183,7 @@ export function PartiesView() {
                                 </option>
                               ))}
                           </select>
-                          <span className="text-[10px] text-slate-400">
+                          <span className="text-[11px] text-slate-400">
                             {grp} · {state.branches.find((b) => b.id === c.branchId)?.name || ''}
                           </span>
                         </div>
@@ -1232,7 +1235,7 @@ export function PartiesView() {
                                 recordId: c.id,
                               })
                             }
-                            className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                            className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
                           >
                             <FileText className="w-3 h-3" />
                             <span>كشف</span>
@@ -1401,7 +1404,7 @@ export function PartiesView() {
                               recordId: s.id,
                             })
                           }
-                          className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                          className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
                         >
                           <FileText className="w-3 h-3" />
                           <span>كشف</span>
@@ -1482,7 +1485,7 @@ export function PartiesView() {
                                 recordId: s.id,
                               })
                             }
-                            className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                            className="px-1.5 py-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
                           >
                             <FileText className="w-3 h-3" />
                             <span>كشف</span>
@@ -1649,7 +1652,7 @@ export function PartiesView() {
           >
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-display font-bold">إضافة مجموعة تصنيف عملاء</h2>
-              <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
                 التالي: {nextAutoGroupCode}
               </span>
             </div>
@@ -1768,14 +1771,14 @@ export function PartiesView() {
                         <td className="py-2.5 px-4 font-mono text-[11px] font-bold text-brand-700 dark:text-emerald-400">
                           {g.code || String(idx + 1)}
                           {g.shortPrefix && (
-                            <span className="mr-1.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
+                            <span className="mr-1.5 text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
                               {g.shortPrefix}
                             </span>
                           )}
                         </td>
                         <td className="py-2.5 px-4">
                           <div className="font-semibold">{g.name}</div>
-                          <div className="text-[10px] text-slate-400">
+                          <div className="text-[11px] text-slate-400">
                             {g.description || br?.name || '—'}
                           </div>
                         </td>
@@ -2187,7 +2190,7 @@ export function PartiesView() {
                 <label htmlFor="cus-name" className="block font-medium mb-1">
                   اسم العميل *
                   {!canEditCusName && (
-                    <span className="mr-2 text-[10px] text-amber-700 dark:text-amber-300 font-semibold">
+                    <span className="mr-2 text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
                       (تعديل الاسم مقيد بالصلاحية)
                     </span>
                   )}
@@ -2252,7 +2255,7 @@ export function PartiesView() {
                       <UserPlus className="w-4 h-4 shrink-0" />
                       <div>
                         <div className="text-[11px]">زبون جديد</div>
-                        <div className="text-[10px] font-normal opacity-80">بدون رصيد افتتاحي (0.00)</div>
+                        <div className="text-[11px] font-normal opacity-80">بدون رصيد افتتاحي (0.00)</div>
                       </div>
                     </button>
                     <button
@@ -2267,7 +2270,7 @@ export function PartiesView() {
                       <BookOpenCheck className="w-4 h-4 shrink-0" />
                       <div>
                         <div className="text-[11px]">نقل حساب من الدفاتر</div>
-                        <div className="text-[10px] font-normal opacity-80">تسجيل برصيد افتتاحي مرحّل</div>
+                        <div className="text-[11px] font-normal opacity-80">تسجيل برصيد افتتاحي مرحّل</div>
                       </div>
                     </button>
                   </div>

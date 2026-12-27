@@ -260,7 +260,11 @@ test('runCloudSyncAll handles offline queueing, mutex concurrency lock, Push, De
     syncedRes.nextState.customers.find((c) => c.id === cust.id)?.syncFlag,
     1
   );
-  assert.ok(requests.some((r) => r.method === 'DELETE' && r.url.includes('gid-cust-del-1')));
+  assert.ok(
+    requests.some(
+      (r) => r.method === 'PATCH' && r.url.includes('id=eq.cust-del-1') && !r.url.includes('or=(')
+    )
+  );
 });
 
 test('repairSyncRange supports Push re-queueing (syncFlag=0) and Pull watermark rewind', () => {
@@ -505,7 +509,10 @@ test('buildSupabaseUpsertRow populates NOT NULL columns for all 16 syncable tabl
       nowIso: '2026-12-12T10:00:00.000Z',
       trustedMs: 1797000000000,
     });
-    assert.equal(row.global_id, `gid-${tbl}`);
+    assert.match(
+      String(row.global_id),
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/i
+    );
     assert.equal(row.tenant_id, 'tenant-owner-1');
     assert.equal(row.user_id, 'tenant-owner-1');
     assert.ok(row.payload_json && typeof row.payload_json === 'object');

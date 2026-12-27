@@ -24,6 +24,7 @@ import type {
   Customer,
   CustomerGroup,
   CustomerMessageLog,
+  CustomerTransfer,
   CustomRoleTemplate,
   DailyShiftClosing,
   DeepLinkTarget,
@@ -163,6 +164,8 @@ import {
   type IncomingSyncFileCandidate,
 } from '../utils/backupSyncEngine';
 import {
+  canUserUseCashbox,
+  canUserUseWarehouse,
   checkUserDiscountLimit,
   generateBranchPrefixAndRange,
   generateNextBranchCode,
@@ -172,6 +175,8 @@ import {
   getResolvedNumbering,
   getUserAccessibleBranchIds,
   hasBranchPermission,
+  renumberInvoicesAfterDelete,
+  renumberVouchersAfterDelete,
   resolveOpeningBalanceByOrigin,
 } from '../utils/rbacNumbering';
 import { computeCustomerAgingAndOverdue } from '../utils/customerAgingEngine';
@@ -261,8 +266,10 @@ import {
   buildJournalEntryFromOpeningBalance,
   buildJournalEntryFromStocktake,
   buildJournalEntryFromVoucher,
+  buildYearEndClosingJournalEntry,
   createBalancedJournalEntry,
   ensureEssentialChartOfAccounts,
+  renumberJournalEntriesAfterDelete,
   resolveWorkerExpensesAccount,
 } from '../utils/journalEngine';
 import { getSecureCloudSession, setSecureCloudSession } from '../utils/secureSessionStore';
@@ -495,6 +502,8 @@ interface StoreContextValue {
     toWarehouseId: string;
     itemId: string;
     quantity: number;
+    transferPrice?: number;
+    currency?: string;
     notes?: string;
   }) => { ok: boolean; error?: string };
   receiveStockTransfer: (transferId: string) => { ok: boolean; error?: string };
@@ -505,6 +514,7 @@ interface StoreContextValue {
     toBranchId: string;
     toCashboxId: string;
     amount: number;
+    currency?: string;
     notes?: string;
     requireApproval?: boolean;
   }) => { ok: boolean; transfer?: CashTransfer; error?: string };
@@ -533,8 +543,11 @@ interface StoreContextValue {
     toRegionId?: string;
     toGroupId?: string;
     date: string;
+    currency?: string;
     notes?: string;
   }) => { ok: boolean; error?: string };
+  receiveCustomerTransfer: (transferId: string) => { ok: boolean; error?: string };
+  cancelCustomerTransfer: (transferId: string) => { ok: boolean; error?: string };
 
   // Inter-Branch Stock Requests (طلب تحويل / تزويد بضاعة بين الفروع)
   createStockRequest: (input: {
@@ -669,12 +682,30 @@ interface StoreContextValue {
   ) => { ok: boolean; account?: Account; employee?: EmployeeRecord; error?: string };
   deleteAccount: (id: string) => { ok: boolean; error?: string };
   archiveAccount: (id: string, isActive: boolean) => { ok: boolean; error?: string };
-  saveCashbox: (cb: Omit<Cashbox, 'id' | 'branchId'> & { id?: string }) => { ok: boolean; error?: string };
+  executeYearEndClosing: (params: {
+    closingDate: string;
+    branchId: string;
+    notes?: string;
+  }) => { ok: boolean; entry?: JournalEntry; netIncome?: number; error?: string };
+  saveCashbox: (cb: Omit<Cashbox, 'id' | 'branchId'> & { id?: string; branchId?: string }) => { ok: boolean; error?: string };
   saveBudget: (bdg: Omit<Budget, 'id'> & { id?: string }) => { ok: boolean; error?: string };
   deleteBudget: (id: string) => { ok: boolean; error?: string };
 
   // Admin
   saveBranch: (branch: Omit<Branch, 'id' | 'createdAt'> & { id?: string }) => { ok: boolean; error?: string; branch?: Branch };
+  setBranchDefaults: (
+    branchId: string,
+    defaults: { defaultCashboxId?: string; defaultWarehouseId?: string }
+  ) => { ok: boolean; error?: string };
+  updateUserResourceLinks: (
+    userId: string,
+    links: {
+      allowedCashboxIds?: string[];
+      allowedWarehouseIds?: string[];
+      defaultCashboxId?: string;
+      defaultWarehouseId?: string;
+    }
+  ) => { ok: boolean; error?: string };
   deleteBranch: (branchId: string) => { ok: boolean; error?: string };
   generateBranchOneTimeToken: (branchId: string) => Promise<{ ok: boolean; token?: string; branchName?: string; error?: string }>;
   regenerateBranchJoinKey: (branchId: string) => { ok: boolean; branchJoinKey?: string; error?: string };
@@ -696,7 +727,7 @@ interface StoreContextValue {
       id?: string;
       licenseKey?: string;
     }
-  ) => { ok: boolean; error?: string };
+  ) => Promise<{ ok: boolean; error?: string }>;
   provisionSubscriberAccount: (input: {
     officeName: string;
     ownerName: string;
@@ -709,8 +740,8 @@ interface StoreContextValue {
     maxBranches: number;
     syncMode: 'cloud' | 'drive_only';
   }) => Promise<{ ok: boolean; subscription?: ClientSubscription; cloudProvisioned?: boolean; error?: string }>;
-  renewSubscription: (id: string, extraDays: number, fee: number) => { ok: boolean; error?: string };
-  toggleSubscriptionStatus: (id: string) => { ok: boolean; error?: string };
+  renewSubscription: (id: string, extraDays: number, fee: number) => Promise<{ ok: boolean; error?: string }>;
+  toggleSubscriptionStatus: (id: string) => Promise<{ ok: boolean; error?: string }>;
   deleteSubscription: (id: string) => { ok: boolean; error?: string };
   setOwnerSubscriptions: (nextSubs: ClientSubscription[], message?: string) => void;
   updateOwnerConfig: (
@@ -1008,12 +1039,12 @@ function loadInitialState(): AppState {
   const ownerIdDefault = seed.settings.ownerUserId || 'usr-admin';
 
   try {
-    let raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const bridgeRaw = getAndroidBridge()?.loadSqliteState?.();
-      if (bridgeRaw && bridgeRaw.trim().startsWith('{')) {
-        raw = bridgeRaw;
-      }
+    let raw: string | null = null;
+    const bridgeRaw = getAndroidBridge()?.loadSqliteState?.();
+    if (bridgeRaw && bridgeRaw.trim().startsWith('{')) {
+      raw = bridgeRaw;
+    } else {
+      raw = localStorage.getItem(STORAGE_KEY);
     }
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AppState>;
@@ -1274,9 +1305,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           chainedReversed.push(chained);
           prevLog = chained;
         }
+        const combinedLogs = [...chainedReversed.reverse(), ...next.auditLogs.slice(addedCount)];
+        const maxAuditLogs =
+          next.settings.memoryMode === 'developer_full' ? 5000 : 1500;
         return {
           ...next,
-          auditLogs: [...chainedReversed.reverse(), ...next.auditLogs.slice(addedCount)],
+          auditLogs:
+            combinedLogs.length > maxAuditLogs
+              ? combinedLogs.slice(0, maxAuditLogs)
+              : combinedLogs,
         };
       }
       return next;
@@ -1538,8 +1575,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       } else {
         localStorage.setItem(STORAGE_KEY, serialized);
       }
-    } catch {
-      // ignore quota error
+    } catch (storageErr) {
+      if (!(window as unknown as { __alkQuotaWarned?: boolean }).__alkQuotaWarned) {
+        (window as unknown as { __alkQuotaWarned?: boolean }).__alkQuotaWarned = true;
+        console.warn('localStorage quota reached; relying on durable IndexedDB/SQLite mirror.', storageErr);
+        pushToast(
+          'warning',
+          'ذاكرة المتصفح المحلية امتلأت (5MB) — يتم الحفظ في القاعدة المتينة. يرجى تصدير نسخة احتياطية وأرشفة السنة السابقة.'
+        );
+      }
     }
     if (!serialized) return;
     const timer = window.setTimeout(() => {
@@ -1998,8 +2042,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const merged = new Map<string, ClientSubscription>();
       for (const localSub of prev.subscriptions) merged.set(localSub.id, localSub);
       for (const remoteSub of res.subscriptions) merged.set(remoteSub.id, remoteSub);
+
+      const myTenantId = (prev.settings.syncConfig?.tenantId || '').trim();
+      const myOwnerUid = (prev.settings.ownerUserId || prev.settings.syncConfig?.cloudUserId || '').trim();
+      const mySub = res.subscriptions.find(
+        (s) =>
+          (myTenantId && s.tenantId === myTenantId) ||
+          (myOwnerUid && (s.tenantId === myOwnerUid || s.id === myOwnerUid))
+      );
+      const nextSettings = { ...prev.settings };
+      if (mySub) {
+        const isActiveRemote = mySub.status === 'active' || mySub.status === 'trial';
+        if (mySub.syncMode === 'cloud' && isActiveRemote) {
+          nextSettings.subscriptionMode = 'cloud_and_drive';
+          nextSettings.serverSubscriptionConfirmedAt = new Date().toISOString();
+        } else {
+          nextSettings.subscriptionMode = 'drive_only';
+          nextSettings.serverSubscriptionConfirmedAt = undefined;
+        }
+      }
+
       return {
         ...prev,
+        settings: nextSettings,
         subscriptions: Array.from(merged.values()),
       };
     });
@@ -2278,6 +2343,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           : b
       );
 
+      let branchCloudSyncActive = false;
       setState((prev) => {
         const curCfg = prev.settings.syncConfig || getDefaultSyncConfig(prev.settings.companyEmail);
         const existingWhForBranch =
@@ -2329,6 +2395,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               },
             ];
 
+        const remoteSub = remoteRes.subscription as
+          | { status?: string; syncMode?: string; sync_mode?: string; isActive?: boolean; endDate?: string; end_date?: string }
+          | null
+          | undefined;
+        const remoteSubMode = String(remoteSub?.syncMode || remoteSub?.sync_mode || '').toLowerCase();
+        const remoteSubStatus = String(remoteSub?.status || '').toLowerCase();
+        const remoteSubActive =
+          remoteSub !== null &&
+          remoteSub !== undefined &&
+          remoteSub.isActive !== false &&
+          remoteSubStatus !== 'suspended' &&
+          remoteSubStatus !== 'expired' &&
+          remoteSubStatus !== 'cancelled' &&
+          (!remoteSub.endDate && !remoteSub.end_date
+            ? true
+            : String(remoteSub.endDate || remoteSub.end_date).slice(0, 10) >= todayIso);
+        const branchShouldEnableCloudSync =
+          remoteSubActive &&
+          remoteSubMode !== 'drive_only' &&
+          remoteSubMode !== 'local_only';
+        branchCloudSyncActive = branchShouldEnableCloudSync;
+
         return {
           ...prev,
           branches: sanitizedBranches,
@@ -2344,6 +2432,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             companyName: remoteRes.company?.companyName?.trim() || prev.settings.companyName,
             phone: remoteRes.company?.phone?.trim() || prev.settings.phone,
             ownerUserId: remoteRes.userId || prev.settings.ownerUserId,
+            subscriptionMode: branchShouldEnableCloudSync
+              ? 'cloud_and_drive'
+              : prev.settings.subscriptionMode,
+            serverSubscriptionConfirmedAt: branchShouldEnableCloudSync
+              ? nowIso
+              : prev.settings.serverSubscriptionConfirmedAt,
             syncConfig: {
               ...curCfg,
               tenantId: remoteRes.tenantId || remoteRes.userId,
@@ -2353,6 +2447,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               deviceRole: 'branch_offline',
               lockedBranchId: sanitizedBranch.id,
               branchJoinKey: cleanKey,
+              autoSyncEnabled: branchShouldEnableCloudSync ? true : curCfg.autoSyncEnabled,
               licenseLockedLocally: true,
               licenseActivatedViaImportAt: curCfg.licenseActivatedViaImportAt || nowIso,
               masterKeyRequiredForAdminOverride: true,
@@ -2396,6 +2491,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             },
           },
         }));
+        // If parent subscriber has an active cloud subscription, trigger an immediate silent pull so branch stays in sync right away
+        if (
+          branchCloudSyncActive ||
+          (stateRef.current.settings.subscriptionMode === 'cloud_and_drive' &&
+            stateRef.current.settings.serverSubscriptionConfirmedAt)
+        ) {
+          window.setTimeout(() => {
+            void runCloudSyncNow(true);
+          }, 400);
+        }
       }
       window.dispatchEvent(new CustomEvent('alk-license-state-changed'));
       pushToast(
@@ -2425,6 +2530,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const subCheck = evaluateSubscriptionAccess(matchedSub, todayIso);
         if (!subCheck.ok) return { ok: false, error: subCheck.error || 'اشتراك الشركة غير مفعل.' };
       }
+      const offlineCloudEnabled =
+        matchedSub?.syncMode === 'cloud' &&
+        evaluateSubscriptionAccess(matchedSub, todayIso).ok;
       setState((prev) => {
         const curCfg = prev.settings.syncConfig || getDefaultSyncConfig(prev.settings.companyEmail);
         return {
@@ -2438,12 +2546,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             : prev.branches,
           settings: {
             ...prev.settings,
+            subscriptionMode: offlineCloudEnabled ? 'cloud_and_drive' : prev.settings.subscriptionMode,
+            serverSubscriptionConfirmedAt: offlineCloudEnabled
+              ? prev.settings.serverSubscriptionConfirmedAt || nowIso
+              : prev.settings.serverSubscriptionConfirmedAt,
             syncConfig: {
               ...curCfg,
               tenantId: tenant,
               deviceRole: 'branch_offline',
               lockedBranchId: localBranch.id,
               branchJoinKey: cleanKey,
+              autoSyncEnabled: offlineCloudEnabled ? true : curCfg.autoSyncEnabled,
               licenseLockedLocally: true,
               licenseActivatedViaImportAt: curCfg.licenseActivatedViaImportAt || nowIso,
               masterKeyRequiredForAdminOverride: true,
@@ -2478,6 +2591,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const syncGate = isCloudSyncAllowedForSubscriber({
       subscriptionMode: stateRef.current.settings.subscriptionMode,
       cloudSyncGrant: stateRef.current.settings.cloudSyncGrant,
+      serverSubscriptionConfirmed: Boolean(stateRef.current.settings.serverSubscriptionConfirmedAt),
       currentDeviceFingerprint: getDeviceFingerprint(),
       todayIso,
       lastSeenEpochDay: loadLastSeenEpochDay(),
@@ -2795,6 +2909,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const grant = isCloudSyncAllowedForSubscriber({
         subscriptionMode: stateRef.current.settings.subscriptionMode,
         cloudSyncGrant: stateRef.current.settings.cloudSyncGrant,
+        serverSubscriptionConfirmed: Boolean(stateRef.current.settings.serverSubscriptionConfirmedAt),
         currentDeviceFingerprint: getDeviceFingerprint(),
         todayIso,
         lastSeenEpochDay: loadLastSeenEpochDay(),
@@ -2878,6 +2993,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const grant = isCloudSyncAllowedForSubscriber({
       subscriptionMode: stateRef.current.settings.subscriptionMode,
       cloudSyncGrant: stateRef.current.settings.cloudSyncGrant,
+      serverSubscriptionConfirmed: Boolean(stateRef.current.settings.serverSubscriptionConfirmedAt),
       currentDeviceFingerprint: getDeviceFingerprint(),
       todayIso,
       lastSeenEpochDay: loadLastSeenEpochDay(),
@@ -3662,10 +3778,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       };
     }
     if (!input.warehouseId) return { ok: false, error: 'يرجى اختيار المخزن.' };
+    const selectedWh = state.warehouses.find((w) => w.id === input.warehouseId);
+    if (!selectedWh) return { ok: false, error: 'المخزن المختار غير موجود.' };
+    if (!canUserUseWarehouse(selectedWh, currentUser)) {
+      return { ok: false, error: `لا تملك صلاحية العمل على المخزن "${selectedWh.name}".` };
+    }
     if (!input.partyId) return { ok: false, error: 'يرجى اختيار العميل أو المورد.' };
     if (input.lines.length === 0) return { ok: false, error: 'يجب إضافة صنف واحد على الأقل للفاتورة.' };
-    if (input.paymentMethod === 'cash' && !input.cashboxId) {
-      return { ok: false, error: 'يرجى اختيار الصندوق للدفع النقدي.' };
+    if (input.paymentMethod === 'cash') {
+      if (!input.cashboxId) return { ok: false, error: 'يرجى اختيار الصندوق للدفع النقدي.' };
+      const selectedCb = state.cashboxes.find((c) => c.id === input.cashboxId);
+      if (!selectedCb) return { ok: false, error: 'الصندوق المختار غير موجود.' };
+      if (!canUserUseCashbox(selectedCb, currentUser)) {
+        return { ok: false, error: `لا تملك صلاحية التحصيل أو الصرف من الصندوق "${selectedCb.name}".` };
+      }
     }
 
     const branchId = workingBranchId;
@@ -3744,20 +3870,37 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const brIndex = Math.max(1, state.branches.findIndex((b) => b.id === branchId) + 1);
     const brObj = state.branches.find((b) => b.id === branchId) ?? null;
     const invRule = numCfg[input.type];
+    const existingBranchInvNumbers = state.invoices
+      .filter(
+        (i) =>
+          i.type === input.type &&
+          (invRule?.includeBranchCode ? true : i.branchId === branchId)
+      )
+      .map((i) => i.invoiceNumber);
     const invoiceNumber = generateNextSmartCode({
       docKey: input.type,
       config: numCfg,
-      existingCodes: state.invoices
-        .filter(
-          (i) =>
-            i.type === input.type &&
-            (invRule?.includeBranchCode ? true : i.branchId === branchId)
-        )
-        .map((i) => i.invoiceNumber),
+      existingCodes: existingBranchInvNumbers,
       branch: brObj,
       branchIndex: brIndex,
       dateIso: input.date,
+      reuseDeletedGap: Boolean(state.settings.reuseDeletedDocNumbers),
     });
+    const checkAllBranches = Boolean(
+      invRule?.includeBranchCode && numCfg.globalSequenceAcrossBranches !== false
+    );
+    const isDuplicateInvNum = state.invoices.some(
+      (i) =>
+        i.type === input.type &&
+        (checkAllBranches ? true : i.branchId === branchId) &&
+        i.invoiceNumber.trim().toUpperCase() === invoiceNumber.trim().toUpperCase()
+    );
+    if (isDuplicateInvNum) {
+      return {
+        ok: false,
+        error: `رقم الفاتورة (${invoiceNumber}) مسجل مسبقاً. تم إيقاف الحفظ لمنع التكرار.`,
+      };
+    }
 
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
@@ -4102,6 +4245,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           actor: { id: currentUser.id, fullName: currentUser.fullName },
           ownerUserId: ownerUid,
           cashboxes: nextCashboxes,
+          customers: nextCustomers,
+          suppliers: prev.suppliers,
           branchPrefix: brObjForJe?.code,
         });
         if (qrJournal) {
@@ -4868,15 +5013,54 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
+      const rawCombinedLedger = [...reversalLedgers, ...(prev.productLedger || [])];
+      const shouldRenumber =
+        !inv.isSynced && prev.settings.autoRenumberOnDelete !== false;
+      const brObjRen = prev.branches.find((b) => b.id === inv.branchId) ?? null;
+      const brIdxRen = Math.max(1, prev.branches.findIndex((b) => b.id === inv.branchId) + 1);
+      const effectiveLockedDate =
+        prev.settings.branchLockedDates?.[inv.branchId] || prev.settings.lockedUntilDate;
+      const renResult = shouldRenumber
+        ? renumberInvoicesAfterDelete({
+            invoices: prev.invoices,
+            deletedInvoice: inv,
+            config: getResolvedNumbering(prev.settings),
+            branch: brObjRen,
+            branches: prev.branches,
+            branchIndex: brIdxRen,
+            lockedUntilDate: effectiveLockedDate,
+            journalEntries: nextJournalEntries,
+            productLedger: rawCombinedLedger,
+          })
+        : {
+            invoices: prev.invoices.filter((i) => i.id !== invoiceId),
+            journalEntries: nextJournalEntries,
+            productLedger: rawCombinedLedger,
+            renumberedMap: {} as Record<string, string>,
+            renumberedCount: 0,
+          };
+
+      const branchPrefixById = Object.fromEntries(
+        prev.branches.map((b, i) => [b.id, b.branchPrefix || b.code || `B${i + 1}`])
+      );
+      const jeRenResult = shouldRenumber
+        ? renumberJournalEntriesAfterDelete({
+            entries: renResult.journalEntries,
+            targetYear: inv.date.slice(0, 4),
+            lockedUntilDate: effectiveLockedDate,
+            branchPrefixById,
+          })
+        : { entries: renResult.journalEntries, renumberedCount: 0 };
+
       return {
         ...prev,
         items,
         customers,
         suppliers,
         cashboxes,
-        invoices: prev.invoices.filter((i) => i.id !== invoiceId),
-        productLedger: [...reversalLedgers, ...(prev.productLedger || [])],
-        journalEntries: nextJournalEntries,
+        invoices: renResult.invoices,
+        productLedger: renResult.productLedger,
+        journalEntries: jeRenResult.entries,
         pendingBranchEditsLog: nextPendingEdits,
         syncOutbox: nextOutbox,
         auditLogs: [
@@ -4887,7 +5071,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             inv.id,
             inv.invoiceNumber,
             `الطرف: ${inv.partyName} | الصافي: ${inv.netTotal}`,
-            'تم الحذف وعكس الأثر المخزني والمالي',
+            renResult.renumberedCount > 0
+              ? `تم الحذف وعكس الأثر وإعادة ترقيم ${renResult.renumberedCount} فاتورة محلية تسلسلياً`
+              : 'تم الحذف وعكس الأثر المخزني والمالي',
             inv.branchId
           ),
           ...prev.auditLogs,
@@ -4911,6 +5097,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, error: 'لا تملك صلاحية إنشاء سندات مالية في هذا الفرع.' };
     }
     if (!input.cashboxId) return { ok: false, error: 'يرجى اختيار الصندوق.' };
+    const selectedCb = state.cashboxes.find((c) => c.id === input.cashboxId);
+    if (!selectedCb) return { ok: false, error: 'الصندوق المختار غير موجود.' };
+    if (!canUserUseCashbox(selectedCb, currentUser)) {
+      return { ok: false, error: `لا تملك صلاحية التعامل مع الصندوق "${selectedCb.name}".` };
+    }
     if (!input.accountId) return { ok: false, error: 'يرجى اختيار الحساب المالي.' };
     if (input.amount <= 0) return { ok: false, error: 'يجب أن يكون المبلغ أكبر من صفر.' };
     if ((input.type === 'receipt_customer' || input.type === 'payment_customer') && !input.partyId) {
@@ -5194,6 +5385,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         actor: { id: currentUser.id, fullName: currentUser.fullName },
         ownerUserId: ownerUid,
         cashboxes,
+        customers,
+        suppliers,
         branchPrefix: brObjV?.code,
       });
       const updatedAccounts = autoJournal
@@ -5522,14 +5715,50 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
+      const shouldRenumberV =
+        !v.isSynced && prev.settings.autoRenumberOnDelete !== false;
+      const brObjRenV = prev.branches.find((b) => b.id === v.branchId) ?? null;
+      const brIdxRenV = Math.max(1, prev.branches.findIndex((b) => b.id === v.branchId) + 1);
+      const effectiveLockedDateV =
+        prev.settings.branchLockedDates?.[v.branchId] || prev.settings.lockedUntilDate;
+      const renResultV = shouldRenumberV
+        ? renumberVouchersAfterDelete({
+            vouchers: prev.vouchers,
+            deletedVoucher: v,
+            config: getResolvedNumbering(prev.settings),
+            branch: brObjRenV,
+            branches: prev.branches,
+            branchIndex: brIdxRenV,
+            lockedUntilDate: effectiveLockedDateV,
+            journalEntries: nextJournalEntries,
+          })
+        : {
+            vouchers: prev.vouchers.filter((x) => x.id !== voucherId),
+            journalEntries: nextJournalEntries,
+            renumberedMap: {} as Record<string, string>,
+            renumberedCount: 0,
+          };
+
+      const branchPrefixByIdV = Object.fromEntries(
+        prev.branches.map((b, i) => [b.id, b.branchPrefix || b.code || `B${i + 1}`])
+      );
+      const jeRenResultV = shouldRenumberV
+        ? renumberJournalEntriesAfterDelete({
+            entries: renResultV.journalEntries,
+            targetYear: v.date.slice(0, 4),
+            lockedUntilDate: effectiveLockedDateV,
+            branchPrefixById: branchPrefixByIdV,
+          })
+        : { entries: renResultV.journalEntries, renumberedCount: 0 };
+
       return {
         ...prev,
         cashboxes,
         customers,
         suppliers,
         accounts,
-        vouchers: prev.vouchers.filter((x) => x.id !== voucherId),
-        journalEntries: nextJournalEntries,
+        vouchers: renResultV.vouchers,
+        journalEntries: jeRenResultV.entries,
         pendingBranchEditsLog: nextPendingEdits,
         syncOutbox: nextOutbox,
         auditLogs: [
@@ -5540,7 +5769,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             v.id,
             v.voucherNumber,
             `المبلغ: ${v.amount} | ${v.partyName || v.notes}`,
-            'تم الحذف وعكس الرصيد',
+            renResultV.renumberedCount > 0
+              ? `تم الحذف وعكس الرصيد وإعادة ترقيم ${renResultV.renumberedCount} سند محلي تسلسلياً`
+              : 'تم الحذف وعكس الرصيد',
             v.branchId
           ),
           ...prev.auditLogs,
@@ -5783,6 +6014,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         existingEntries: reversedJournals,
         actor: { id: currentUser.id, fullName: currentUser.fullName },
         ownerUserId: ownerUid,
+        cashboxes,
+        customers,
+        suppliers,
       });
       if (replacementJournal) {
         nextOutbox = enqueueOutboxEntry(nextOutbox, {
@@ -5952,6 +6186,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
     const autoReceive = state.settings.autoApproveTransfers;
 
+    const unitTransferPrice =
+      typeof input.transferPrice === 'number' && Number.isFinite(input.transferPrice) && input.transferPrice >= 0
+        ? roundMoney(input.transferPrice)
+        : roundMoney(item.costPrice);
+    const qtyRounded = roundMoney(input.quantity);
+    const transferCurrency = (input.currency || state.settings.currencySymbol || 'ر.ي').trim() || 'ر.ي';
+
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
     const newTransfer: StockTransfer = stampSyncMetadata(
@@ -5970,7 +6211,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         itemType: item.itemType,
         costPrice: item.costPrice,
         sellPrice: item.sellPrice,
-        quantity: roundMoney(input.quantity),
+        transferPrice: unitTransferPrice,
+        totalValue: roundMoney(qtyRounded * unitTransferPrice),
+        currency: transferCurrency,
+        quantity: qtyRounded,
         status: (autoReceive ? 'received' : 'pending') as 'pending' | 'received',
         notes: input.notes?.trim() || undefined,
         createdByUserId: currentUser.id,
@@ -6425,6 +6669,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         fromCashboxId: srcCashbox.id,
         toCashboxId: destCashbox.id,
         amount: cleanAmt,
+        currency: (input.currency || state.settings.currencySymbol || 'ر.ي').trim() || 'ر.ي',
         status: autoReceive ? 'received' : 'pending',
         notes: input.notes?.trim() || undefined,
         createdByUserId: currentUser.id,
@@ -7129,50 +7374,74 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
+    const autoReceive = Boolean(state.settings.autoApproveTransfers);
+    const transferCurrency = (input.currency || state.settings.currencySymbol || 'ر.ي').trim() || 'ر.ي';
 
-    const record = {
-      id: makeId('ct'),
-      transferNumber,
-      date: input.date,
-      customerId: customer.id,
-      customerName: customer.name,
-      fromBranchId: customer.branchId,
-      toBranchId: input.toBranchId,
-      transferredBalance: customer.balance,
-      notes: input.notes?.trim() || undefined,
-      createdByUserId: currentUser.id,
-      createdByName: currentUser.fullName,
-      createdAt: nowIso,
-    };
+    const record: CustomerTransfer = stampSyncMetadata(
+      {
+        id: makeId('ct'),
+        transferNumber,
+        date: input.date,
+        customerId: customer.id,
+        customerName: customer.name,
+        fromBranchId: customer.branchId,
+        toBranchId: input.toBranchId,
+        toRegionId: destRegion,
+        toGroupId: destGroup,
+        transferredBalance: customer.balance,
+        currency: transferCurrency,
+        status: autoReceive ? 'received' : 'pending',
+        notes: input.notes?.trim() || undefined,
+        createdByUserId: currentUser.id,
+        createdByName: currentUser.fullName,
+        receivedByUserId: autoReceive ? currentUser.id : undefined,
+        receivedByName: autoReceive ? currentUser.fullName : undefined,
+        receivedAt: autoReceive ? nowIso : undefined,
+        createdAt: nowIso,
+      },
+      { userId: ownerUid, branchId: customer.branchId, nowIso }
+    );
 
     setState((prev) => {
       const fromName = prev.branches.find((b) => b.id === customer.branchId)?.name ?? customer.branchId;
       const toName = prev.branches.find((b) => b.id === input.toBranchId)?.name ?? input.toBranchId;
       let transferredCustomer: Customer | null = null;
-      const nextCustomers = prev.customers.map((c) => {
-        if (c.id !== customer.id) return c;
-        transferredCustomer = {
-          ...c,
-          branchId: input.toBranchId,
-          regionId: destRegion,
-          groupId: destGroup,
-          syncFlag: 0 as const,
-          updatedAt: nowIso,
-        };
-        return transferredCustomer;
-      });
-      const nextOutbox = transferredCustomer
-        ? enqueueOutboxEntry(prev.syncOutbox, {
-            tableName: 'customers',
-            operation: 'UPDATE',
-            recordId: (transferredCustomer as Customer).id,
-            globalId: (transferredCustomer as Customer).globalId || (transferredCustomer as Customer).id,
-            payload: transferredCustomer,
-            userId: ownerUid,
-            branchId: input.toBranchId,
-            nowIso,
+      const nextCustomers = autoReceive
+        ? prev.customers.map((c) => {
+            if (c.id !== customer.id) return c;
+            transferredCustomer = {
+              ...c,
+              branchId: input.toBranchId,
+              regionId: destRegion,
+              groupId: destGroup,
+              syncFlag: 0 as const,
+              updatedAt: nowIso,
+            };
+            return transferredCustomer;
           })
-        : prev.syncOutbox;
+        : prev.customers;
+      let nextOutbox = enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'customer_transfers',
+        operation: 'INSERT',
+        recordId: record.id,
+        globalId: record.globalId || record.id,
+        payload: record,
+        userId: ownerUid,
+        branchId: customer.branchId,
+        nowIso,
+      });
+      if (transferredCustomer) {
+        nextOutbox = enqueueOutboxEntry(nextOutbox, {
+          tableName: 'customers',
+          operation: 'UPDATE',
+          recordId: (transferredCustomer as Customer).id,
+          globalId: (transferredCustomer as Customer).globalId || (transferredCustomer as Customer).id,
+          payload: transferredCustomer,
+          userId: ownerUid,
+          branchId: input.toBranchId,
+          nowIso,
+        });
+      }
       return {
         ...prev,
         customers: nextCustomers,
@@ -7182,11 +7451,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           makeAudit(
             currentUser,
             'transfer',
-            'نقل حساب عميل',
+            autoReceive ? 'نقل حساب عميل (معتمد تلقائياً)' : 'طلب نقل حساب عميل (بانتظار الاستلام)',
             customer.id,
             customer.name,
-            `الفرع: ${fromName} | الرصيد: ${customer.balance}`,
-            `الفرع الجديد: ${toName} | الرصيد المنقول: ${customer.balance}`,
+            `الفرع: ${fromName} | الرصيد: ${customer.balance} ${transferCurrency}`,
+            `الفرع الجديد: ${toName} | الرصيد المنقول: ${customer.balance} ${transferCurrency}`,
             input.toBranchId
           ),
           ...prev.auditLogs,
@@ -7194,7 +7463,188 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       };
     });
 
-    pushToast('success', `تم نقل حساب العميل "${customer.name}" بالكامل إلى الفرع الجديد.`);
+    pushToast(
+      'success',
+      autoReceive
+        ? `تم نقل حساب العميل "${customer.name}" بالكامل إلى الفرع الجديد.`
+        : `تم إرسال طلب نقل العميل "${customer.name}" بانتظار تأكيد الفرع المستلم.`
+    );
+    return { ok: true };
+  };
+
+  const receiveCustomerTransfer: StoreContextValue['receiveCustomerTransfer'] = (transferId) => {
+    if (!currentUser) return { ok: false, error: 'الرجاء تسجيل الدخول.' };
+    const tr = state.customerTransfers.find((t) => t.id === transferId);
+    if (!tr || tr.status !== 'pending') {
+      return { ok: false, error: 'طلب نقل العميل غير متاح للاستلام.' };
+    }
+    if (currentUser.role !== 'admin' && currentUser.branchId !== tr.toBranchId) {
+      return { ok: false, error: 'يحق للفرع المستلم أو مدير النظام تأكيد استلام العميل.' };
+    }
+    const customer = state.customers.find((c) => c.id === tr.customerId);
+    if (!customer) return { ok: false, error: 'العميل غير موجود.' };
+
+    const nowIso = getTrustedIsoTimestamp();
+    const ownerUid = resolveOwnerUserId(state);
+    const destRegion =
+      tr.toRegionId || state.regions.find((r) => r.branchId === tr.toBranchId)?.id || '';
+    const destGroup =
+      tr.toGroupId || state.customerGroups.find((g) => g.branchId === tr.toBranchId)?.id || '';
+
+    const updatedTr: CustomerTransfer = stampSyncMetadata(
+      {
+        ...tr,
+        status: 'received',
+        receivedByUserId: currentUser.id,
+        receivedByName: currentUser.fullName,
+        receivedAt: nowIso,
+      },
+      { userId: ownerUid, branchId: tr.toBranchId, syncFlag: 0, nowIso }
+    );
+
+    setState((prev) => {
+      let movedCustomer: Customer | null = null;
+      const customers = prev.customers.map((c) => {
+        if (c.id !== tr.customerId) return c;
+        movedCustomer = {
+          ...c,
+          branchId: tr.toBranchId,
+          regionId: destRegion,
+          groupId: destGroup,
+          syncFlag: 0 as const,
+          updatedAt: nowIso,
+        };
+        return movedCustomer;
+      });
+      let nextOutbox = enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'customer_transfers',
+        operation: 'UPDATE',
+        recordId: updatedTr.id,
+        globalId: updatedTr.globalId || updatedTr.id,
+        payload: updatedTr,
+        userId: ownerUid,
+        branchId: tr.toBranchId,
+        nowIso,
+      });
+      if (movedCustomer) {
+        const mc: Customer = movedCustomer;
+        nextOutbox = enqueueOutboxEntry(nextOutbox, {
+          tableName: 'customers',
+          operation: 'UPDATE',
+          recordId: mc.id,
+          globalId: mc.globalId || mc.id,
+          payload: mc,
+          userId: ownerUid,
+          branchId: tr.toBranchId,
+          nowIso,
+        });
+      }
+      return {
+        ...prev,
+        customers,
+        customerTransfers: prev.customerTransfers.map((t) => (t.id === transferId ? updatedTr : t)),
+        syncOutbox: nextOutbox,
+        auditLogs: [
+          makeAudit(
+            currentUser,
+            'receive',
+            'تأكيد استلام نقل عميل',
+            tr.id,
+            tr.transferNumber,
+            'قيد الانتظار',
+            `تم اعتماد نقل العميل ${tr.customerName} برصيد ${tr.transferredBalance} إلى الفرع المستلم`,
+            tr.toBranchId
+          ),
+          ...prev.auditLogs,
+        ],
+      };
+    });
+
+    pushToast('success', `تم تأكيد استلام العميل "${tr.customerName}" وتحديث جاري الفروع.`);
+    return { ok: true };
+  };
+
+  const cancelCustomerTransfer: StoreContextValue['cancelCustomerTransfer'] = (transferId) => {
+    if (!currentUser) return { ok: false, error: 'الرجاء تسجيل الدخول.' };
+    if (currentUser.role === 'junior') {
+      return { ok: false, error: 'غير مصرح للمبتدئ بإلغاء نقل العميل.' };
+    }
+    const tr = state.customerTransfers.find((t) => t.id === transferId);
+    const effectiveStatus = tr?.status ?? 'received';
+    if (!tr || effectiveStatus === 'cancelled') {
+      return { ok: false, error: 'لا يمكن إلغاء هذه العملية.' };
+    }
+    if (effectiveStatus === 'received' && currentUser.role !== 'admin') {
+      return { ok: false, error: 'إلغاء نقل عميل معتمد مخصص لمدير النظام فقط.' };
+    }
+
+    const nowIso = getTrustedIsoTimestamp();
+    const ownerUid = resolveOwnerUserId(state);
+    const updatedTr: CustomerTransfer = stampSyncMetadata(
+      { ...tr, status: 'cancelled' },
+      { userId: ownerUid, branchId: tr.fromBranchId, syncFlag: 0, nowIso }
+    );
+
+    setState((prev) => {
+      let restoredCustomer: Customer | null = null;
+      const customers =
+        effectiveStatus === 'received'
+          ? prev.customers.map((c) => {
+              if (c.id !== tr.customerId) return c;
+              restoredCustomer = {
+                ...c,
+                branchId: tr.fromBranchId,
+                syncFlag: 0 as const,
+                updatedAt: nowIso,
+              };
+              return restoredCustomer;
+            })
+          : prev.customers;
+      let nextOutbox = enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'customer_transfers',
+        operation: 'UPDATE',
+        recordId: updatedTr.id,
+        globalId: updatedTr.globalId || updatedTr.id,
+        payload: updatedTr,
+        userId: ownerUid,
+        branchId: tr.fromBranchId,
+        nowIso,
+      });
+      if (restoredCustomer) {
+        const rc: Customer = restoredCustomer;
+        nextOutbox = enqueueOutboxEntry(nextOutbox, {
+          tableName: 'customers',
+          operation: 'UPDATE',
+          recordId: rc.id,
+          globalId: rc.globalId || rc.id,
+          payload: rc,
+          userId: ownerUid,
+          branchId: tr.fromBranchId,
+          nowIso,
+        });
+      }
+      return {
+        ...prev,
+        customers,
+        customerTransfers: prev.customerTransfers.map((t) => (t.id === transferId ? updatedTr : t)),
+        syncOutbox: nextOutbox,
+        auditLogs: [
+          makeAudit(
+            currentUser,
+            'update',
+            'إلغاء نقل عميل وعكس جاري الفروع',
+            tr.id,
+            tr.transferNumber,
+            effectiveStatus === 'received' ? 'معتمد / مستلم' : 'قيد الانتظار',
+            `تم إلغاء نقل العميل ${tr.customerName} وعكس أثره من كشوفات الطرفين`,
+            tr.fromBranchId
+          ),
+          ...prev.auditLogs,
+        ],
+      };
+    });
+
+    pushToast('info', `تم إلغاء نقل العميل ${tr.transferNumber} وعكس أثره من جاري الفروع.`);
     return { ok: true };
   };
 
@@ -8376,6 +8826,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       customers: state.customers,
     });
     if (!cusDupGuard.ok) return { ok: false, error: cusDupGuard.error };
+    if (cusDupGuard.warning) {
+      pushToast('warning', cusDupGuard.warning);
+    }
     if (input.id) {
       const old = state.customers.find((c) => c.id === input.id);
       if (!old) return { ok: false, error: 'العميل غير موجود.' };
@@ -9147,6 +9600,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             nowIso,
           });
         }
+        for (const ob of batch.openingBalances) {
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'opening_balances',
+            operation: 'INSERT',
+            recordId: ob.id,
+            globalId: ob.id,
+            payload: ob,
+            userId: ownerUid,
+            branchId,
+            nowIso,
+          });
+        }
         for (const je of batch.journalEntries) {
           nextOutbox = enqueueOutboxEntry(nextOutbox, {
             tableName: 'journal_entries',
@@ -9244,6 +9709,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             nowIso,
           });
         }
+        for (const ob of batch.openingBalances) {
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'opening_balances',
+            operation: 'INSERT',
+            recordId: ob.id,
+            globalId: ob.id,
+            payload: ob,
+            userId: ownerUid,
+            branchId,
+            nowIso,
+          });
+        }
         for (const je of batch.journalEntries) {
           nextOutbox = enqueueOutboxEntry(nextOutbox, {
             tableName: 'journal_entries',
@@ -9289,6 +9766,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const importExcelItems: StoreContextValue['importExcelItems'] = ({
     rows,
     targetWarehouseId,
+    sourceFileName = 'Excel',
     preventDuplicates = true,
   }) => {
     if (!currentUser) {
@@ -9307,14 +9785,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
+    const targetWhName = state.warehouses.find((w) => w.id === targetWarehouseId)?.name;
 
     const batch = executeItemExcelImportBatch({
       rows,
       branchId,
       targetWarehouseId,
+      targetWarehouseName: targetWhName,
       existingItems: state.items,
       existingGroups: state.settings.customItemGroups ?? [],
       existingUnits: state.settings.customUnits ?? [],
+      accounts: state.accounts,
+      existingJournalEntries: state.journalEntries || [],
+      actor: { id: currentUser.id, fullName: currentUser.fullName },
+      actorName: currentUser.fullName,
+      todayIso,
+      sourceFileName,
       nowIso,
       ownerUserId: ownerUid,
       preventDuplicates,
@@ -9335,11 +9821,50 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             nowIso,
           });
         }
+        for (const led of batch.productLedgerEntries) {
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'product_ledger',
+            operation: 'INSERT',
+            recordId: led.id,
+            globalId: led.globalId || led.id,
+            payload: led,
+            userId: ownerUid,
+            branchId,
+            nowIso,
+          });
+        }
+        for (const ob of batch.openingBalances) {
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'opening_balances',
+            operation: 'INSERT',
+            recordId: ob.id,
+            globalId: ob.id,
+            payload: ob,
+            userId: ownerUid,
+            branchId,
+            nowIso,
+          });
+        }
+        for (const je of batch.journalEntries) {
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'journal_entries',
+            operation: 'INSERT',
+            recordId: je.id,
+            globalId: je.globalId || je.id,
+            payload: je,
+            userId: ownerUid,
+            branchId,
+            nowIso,
+          });
+        }
         const nextUnits = Array.from(new Set([...(prev.settings.customUnits ?? []), ...batch.addedUnits]));
         const nextGroups = Array.from(new Set([...(prev.settings.customItemGroups ?? []), ...batch.addedGroups]));
         return {
           ...prev,
           items: [...batch.createdItems, ...prev.items],
+          productLedger: [...batch.productLedgerEntries, ...(prev.productLedger || [])],
+          openingBalances: [...batch.openingBalances, ...prev.openingBalances],
+          journalEntries: [...batch.journalEntries, ...(prev.journalEntries || [])],
           settings: {
             ...prev.settings,
             customUnits: nextUnits,
@@ -9354,7 +9879,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               batch.createdItems[0]?.id || branchId,
               `${batch.createdItems.length} صنف`,
               null,
-              `مستبعد للتكرار: ${batch.skippedDuplicates}`,
+              `قيود افتتاحية: ${batch.journalEntries.length} | حركات مخزون: ${batch.productLedgerEntries.length} | مستبعد للتكرار: ${batch.skippedDuplicates}`,
               branchId
             ),
             ...prev.auditLogs,
@@ -9370,6 +9895,77 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       addedUnits: batch.addedUnits,
       skippedDuplicates: batch.skippedDuplicates,
     };
+  };
+
+  const executeYearEndClosing: StoreContextValue['executeYearEndClosing'] = ({
+    closingDate,
+    branchId,
+    notes,
+  }) => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      return { ok: false, error: 'إقفال السنة المالية متاح لمدير النظام فقط.' };
+    }
+    const built = buildYearEndClosingJournalEntry({
+      state: stateRef.current,
+      closingDate,
+      branchId,
+      actor: { id: currentUser.id, fullName: currentUser.fullName },
+      ownerUserId: resolveOwnerUserId(stateRef.current),
+      notes,
+    });
+    if (!built.ok) {
+      return { ok: false, error: built.error };
+    }
+    const nowIso = getTrustedIsoTimestamp();
+    const ownerUid = resolveOwnerUserId(stateRef.current);
+    setState((prev) => {
+      const nextOutbox = enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'journal_entries',
+        operation: 'INSERT',
+        recordId: built.entry.id,
+        globalId: built.entry.globalId || built.entry.id,
+        payload: built.entry,
+        userId: ownerUid,
+        branchId,
+        nowIso,
+      });
+      const nextAccounts = applyJournalEntryToAccounts(prev.accounts, built.entry);
+      const nextBranchLocks = { ...(prev.settings.branchLockedDates || {}) };
+      if (branchId && branchId !== 'all') {
+        const curLock = nextBranchLocks[branchId];
+        if (!curLock || closingDate > curLock) {
+          nextBranchLocks[branchId] = closingDate;
+        }
+      }
+      return {
+        ...prev,
+        accounts: nextAccounts,
+        journalEntries: [built.entry, ...(prev.journalEntries || [])],
+        settings: {
+          ...prev.settings,
+          branchLockedDates: nextBranchLocks,
+        },
+        syncOutbox: nextOutbox,
+        auditLogs: [
+          makeAudit(
+            currentUser,
+            'update',
+            'إقفال السنة المالية',
+            built.entry.id,
+            built.entry.referenceNumber || `CLS-${closingDate.slice(0, 4)}`,
+            `إيرادات: ${built.preview.totalRevenue} | مصروفات: ${built.preview.totalExpense}`,
+            `تم ترحيل صافي الربح/الخسارة (${built.preview.netIncome}) للأرباح المبقاة (acc-302) مع الإبقاء الكامل على أرصدة العملاء والموردين والصناديق والأصول.`,
+            branchId
+          ),
+          ...prev.auditLogs,
+        ],
+      };
+    });
+    pushToast(
+      'success',
+      `تم تنفيذ قيد إقفال السنة المالية (${built.entry.referenceNumber}) بنجاح دون المساس بأي حساب عميل أو مورد أو صندوق أو أصل.`
+    );
+    return { ok: true, entry: built.entry, netIncome: built.preview.netIncome };
   };
 
   // --- Accounting CRUD (with bidirectional COA <-> Employee Sync) ---
@@ -9662,23 +10258,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const writeGuard = ensureWriteAllowed(undefined, workingBranchId);
     if (!writeGuard.ok) return { ok: false, error: writeGuard.error };
     if (!input.name.trim()) return { ok: false, error: 'يرجى إدخال اسم الصندوق.' };
-    const branchId = workingBranchId;
+    const branchId = input.branchId || workingBranchId;
     const nowIso = getTrustedIsoTimestamp();
     const ownerUid = resolveOwnerUserId(state);
     const tenantId = resolveTenantId(state);
     if (input.id) {
       const oldCb = state.cashboxes.find((c) => c.id === input.id);
       if (!oldCb) return { ok: false, error: 'الصندوق غير موجود.' };
+      const targetBranchId = input.branchId || oldCb.branchId;
       const updatedCb = stampSyncMetadata(
         {
           ...oldCb,
           ...input,
           id: oldCb.id,
-          branchId: oldCb.branchId,
+          branchId: targetBranchId,
           tenantId,
           name: input.name.trim(),
+          kind: input.kind ?? oldCb.kind ?? 'cash',
+          currency: input.currency ?? oldCb.currency,
+          assignedUserIds: Array.isArray(input.assignedUserIds)
+            ? input.assignedUserIds
+            : oldCb.assignedUserIds,
         },
-        { userId: ownerUid, branchId: oldCb.branchId, syncFlag: 0, nowIso }
+        { userId: ownerUid, branchId: targetBranchId, syncFlag: 0, nowIso }
       );
       setState((prev) => {
         let nextAccounts = prev.accounts;
@@ -9741,6 +10343,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           tenantId,
           branchId,
           name: input.name.trim(),
+          kind: input.kind || 'cash',
+          currency: input.currency,
+          assignedUserIds: Array.isArray(input.assignedUserIds) ? input.assignedUserIds : undefined,
           balance: roundMoney(input.openingBalance),
           createdAt: nowIso,
         },
@@ -9794,16 +10399,196 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return { ok: true };
   };
 
+  const setBranchDefaults: StoreContextValue['setBranchDefaults'] = (branchId, defaults) => {
+    if (!currentUser || (!hasPermission(currentUser, 'canManageCashboxes') && currentUser.role !== 'admin')) {
+      return { ok: false, error: 'لا تملك صلاحية تعديل الإعدادات الافتراضية للفرع.' };
+    }
+    const targetBr = state.branches.find((b) => b.id === branchId);
+    if (!targetBr) return { ok: false, error: 'الفرع غير موجود.' };
+    const nowIso = getTrustedIsoTimestamp();
+    const ownerUid = resolveOwnerUserId(state);
+    const updatedBr: Branch = stampSyncMetadata(
+      {
+        ...targetBr,
+        defaultCashboxId: defaults.defaultCashboxId || undefined,
+        defaultWarehouseId: defaults.defaultWarehouseId || undefined,
+      },
+      { userId: ownerUid, branchId: targetBr.id, syncFlag: 0, nowIso }
+    );
+    setState((prev) => ({
+      ...prev,
+      branches: prev.branches.map((b) => (b.id === branchId ? updatedBr : b)),
+      syncOutbox: enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'branches',
+        operation: 'UPDATE',
+        recordId: updatedBr.id,
+        globalId: updatedBr.globalId || updatedBr.id,
+        payload: updatedBr,
+        userId: ownerUid,
+        branchId: updatedBr.id,
+        nowIso,
+      }),
+      auditLogs: [
+        makeAudit(
+          currentUser,
+          'update',
+          'ربط افتراضيات الفرع',
+          updatedBr.id,
+          updatedBr.name,
+          `صندوق: ${targetBr.defaultCashboxId || '-'} | مخزن: ${targetBr.defaultWarehouseId || '-'}`,
+          `صندوق: ${updatedBr.defaultCashboxId || '-'} | مخزن: ${updatedBr.defaultWarehouseId || '-'}`,
+          updatedBr.id
+        ),
+        ...prev.auditLogs,
+      ],
+    }));
+    pushToast('success', `تم حفظ الصندوق والمخزن الافتراضيين للفرع "${targetBr.name}".`);
+    return { ok: true };
+  };
+
+  const updateUserResourceLinks: StoreContextValue['updateUserResourceLinks'] = (userId, links) => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      return { ok: false, error: 'ربط المستخدمين بالصناديق والمخازن متاح للمدير العام فقط.' };
+    }
+    const targetUser = state.users.find((u) => u.id === userId);
+    if (!targetUser) return { ok: false, error: 'المستخدم غير موجود.' };
+    const nowIso = getTrustedIsoTimestamp();
+    const ownerUid = resolveOwnerUserId(state);
+    const allowedCashboxIds = links.allowedCashboxIds ?? [];
+    const allowedWarehouseIds = links.allowedWarehouseIds ?? [];
+    const defaultCashboxId =
+      links.defaultCashboxId && (allowedCashboxIds.length === 0 || allowedCashboxIds.includes(links.defaultCashboxId))
+        ? links.defaultCashboxId
+        : undefined;
+    const defaultWarehouseId =
+      links.defaultWarehouseId && (allowedWarehouseIds.length === 0 || allowedWarehouseIds.includes(links.defaultWarehouseId))
+        ? links.defaultWarehouseId
+        : undefined;
+
+    const updatedUser: UserAccount = stampSyncMetadata(
+      {
+        ...targetUser,
+        allowedCashboxIds: allowedCashboxIds.length > 0 ? allowedCashboxIds : undefined,
+        allowedWarehouseIds: allowedWarehouseIds.length > 0 ? allowedWarehouseIds : undefined,
+        defaultCashboxId,
+        defaultWarehouseId,
+      },
+      { userId: ownerUid, branchId: targetUser.branchId, syncFlag: 0, nowIso }
+    );
+
+    setState((prev) => {
+      let nextOutbox = enqueueOutboxEntry(prev.syncOutbox, {
+        tableName: 'users',
+        operation: 'UPDATE',
+        recordId: updatedUser.id,
+        globalId: updatedUser.globalId || updatedUser.id,
+        payload: updatedUser,
+        userId: ownerUid,
+        branchId: updatedUser.branchId,
+        nowIso,
+      });
+
+      // Keep cashbox.assignedUserIds consistent bidirectionally ONLY when restricting or removing explicit assignment
+      const nextCashboxes = prev.cashboxes.map((cb) => {
+        const currentAssigned = Array.isArray(cb.assignedUserIds) ? cb.assignedUserIds : [];
+        const hasUser = currentAssigned.includes(userId);
+        const shouldHave = allowedCashboxIds.includes(cb.id);
+        if (currentAssigned.length > 0 && hasUser && !shouldHave) {
+          const patched = stampSyncMetadata(
+            { ...cb, assignedUserIds: currentAssigned.filter((id) => id !== userId) },
+            { userId: ownerUid, branchId: cb.branchId, syncFlag: 0, nowIso }
+          );
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'cashboxes',
+            operation: 'UPDATE',
+            recordId: patched.id,
+            globalId: patched.globalId || patched.id,
+            payload: patched,
+            userId: ownerUid,
+            branchId: patched.branchId,
+            nowIso,
+          });
+          return patched;
+        }
+        return cb;
+      });
+
+      const nextWarehouses = prev.warehouses.map((wh) => {
+        const currentAssigned = Array.isArray(wh.assignedUserIds) ? wh.assignedUserIds : [];
+        const hasUser = currentAssigned.includes(userId);
+        const shouldHave = allowedWarehouseIds.includes(wh.id);
+        if (currentAssigned.length > 0 && hasUser && !shouldHave) {
+          const patched = stampSyncMetadata(
+            { ...wh, assignedUserIds: currentAssigned.filter((id) => id !== userId) },
+            { userId: ownerUid, branchId: wh.branchId, syncFlag: 0, nowIso }
+          );
+          nextOutbox = enqueueOutboxEntry(nextOutbox, {
+            tableName: 'warehouses',
+            operation: 'UPDATE',
+            recordId: patched.id,
+            globalId: patched.globalId || patched.id,
+            payload: patched,
+            userId: ownerUid,
+            branchId: patched.branchId,
+            nowIso,
+          });
+          return patched;
+        }
+        return wh;
+      });
+
+      return {
+        ...prev,
+        users: prev.users.map((u) => (u.id === userId ? updatedUser : u)),
+        cashboxes: nextCashboxes,
+        warehouses: nextWarehouses,
+        syncOutbox: nextOutbox,
+        auditLogs: [
+          makeAudit(
+            currentUser,
+            'update',
+            'ربط المستخدم بالموارد',
+            updatedUser.id,
+            updatedUser.fullName,
+            null,
+            `صناديق مسموحة: ${allowedCashboxIds.length || 'الكل'} | مخازن مسموحة: ${allowedWarehouseIds.length || 'الكل'}`,
+            updatedUser.branchId
+          ),
+          ...prev.auditLogs,
+        ],
+      };
+    });
+    pushToast('success', `تم حفظ ربط الصناديق والمخازن للمستخدم "${targetUser.fullName}".`);
+    return { ok: true };
+  };
+
   const saveBudget: StoreContextValue['saveBudget'] = (input) => {
     if (!currentUser) return { ok: false, error: 'غير مصرح.' };
+    if (!input.accountId) return { ok: false, error: 'يرجى اختيار الحساب أولاً.' };
     if (input.plannedAmount <= 0) return { ok: false, error: 'يرجى إدخال مبلغ ميزانية صحيح.' };
+    const resolvedBranchId =
+      !input.branchId || input.branchId === 'all'
+        ? state.branches[0]?.id || 'br-main'
+        : input.branchId;
+    const ownerUid = resolveOwnerUserId(state);
+    const nowIso = getTrustedIsoTimestamp();
     if (input.id) {
       setState((prev) => ({
         ...prev,
-        budgets: prev.budgets.map((b) => (b.id === input.id ? { ...b, ...input, id: b.id } : b)),
+        budgets: prev.budgets.map((b) =>
+          b.id === input.id
+            ? stampSyncMetadata(
+                { ...b, ...input, id: b.id, branchId: resolvedBranchId },
+                { userId: ownerUid, branchId: resolvedBranchId, nowIso }
+              )
+            : b
+        ),
       }));
     } else {
-      const created: Budget = { ...input, id: makeId('bdg') };
+      const created: Budget = stampSyncMetadata(
+        { ...input, id: makeId('bdg'), branchId: resolvedBranchId },
+        { userId: ownerUid, branchId: resolvedBranchId, nowIso }
+      );
       setState((prev) => ({
         ...prev,
         budgets: [...prev.budgets, created],
@@ -10454,19 +11239,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (message) pushToast('success', message);
   };
 
-  const saveSubscription: StoreContextValue['saveSubscription'] = (input) => {
+  const saveSubscription: StoreContextValue['saveSubscription'] = async (input) => {
     if (!isOwnerPortal && !isPlatformOwnerSession) {
       return { ok: false, error: 'إدارة الاشتراكات متاحة لمطور المنصة فقط.' };
     }
     if (!input.officeName.trim() || !input.ownerName.trim()) {
       return { ok: false, error: 'يرجى إدخال اسم المكتب واسم المالك.' };
     }
-    const resolved = resolveSupabaseConfig(state.settings.syncConfig);
+    const resolved = resolveSupabaseConfig(stateRef.current.settings.syncConfig);
     const actorUser: UserAccount = currentUser || {
       id: 'owner-portal',
-      username: state.ownerConfig.ownerName,
+      username: stateRef.current.ownerConfig.ownerName,
       password: '',
-      fullName: state.ownerConfig.ownerName,
+      fullName: stateRef.current.ownerConfig.ownerName,
       role: 'admin',
       branchId: 'all',
       phone: '',
@@ -10474,7 +11259,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       createdAt: new Date().toISOString(),
     };
     if (input.id) {
-      const old = state.subscriptions.find((s) => s.id === input.id);
+      const old = stateRef.current.subscriptions.find((s) => s.id === input.id);
       if (!old) return { ok: false, error: 'الاشتراك غير موجود.' };
       const updatedSub: ClientSubscription = {
         ...old,
@@ -10483,6 +11268,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         tenantId: old.tenantId || input.tenantId || old.id,
         licenseKey: old.licenseKey,
       };
+      if (connectivity.isOnline) {
+        const remoteRes = await upsertRemoteSubscription({
+          supabaseUrl: resolved.supabaseUrl,
+          supabaseAnonKey: resolved.supabaseAnonKey,
+          accessToken: stateRef.current.settings.syncConfig?.supabaseAccessToken,
+          subscription: updatedSub,
+          ownerUserId: resolveOwnerUserId(stateRef.current),
+        });
+        if (!remoteRes.ok) {
+          const msg = remoteRes.error || 'تعذر حفظ تعديل الاشتراك على السحابة.';
+          pushToast('error', msg);
+          return { ok: false, error: msg };
+        }
+      }
       setState((prev) => ({
         ...prev,
         subscriptions: prev.subscriptions.map((s) => (s.id === input.id ? updatedSub : s)),
@@ -10500,16 +11299,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...prev.auditLogs,
         ],
       }));
-      if (connectivity.isOnline) {
-        void upsertRemoteSubscription({
-          supabaseUrl: resolved.supabaseUrl,
-          supabaseAnonKey: resolved.supabaseAnonKey,
-          accessToken: state.settings.syncConfig?.supabaseAccessToken,
-          subscription: updatedSub,
-          ownerUserId: resolveOwnerUserId(state),
-        });
-      }
-      pushToast('success', `تم تحديث اشتراك "${input.officeName}".`);
+      pushToast('success', `تم تحديث اشتراك "${input.officeName}" وتأكيده على السحابة.`);
     } else {
       const subId = makeId('sub');
       const licenseKey = input.licenseKey?.trim() || generateLicenseKey(Number(input.startDate.slice(0, 4)) || 2026);
@@ -10522,6 +11312,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ownerName: input.ownerName.trim(),
         createdAt: new Date().toISOString(),
       };
+      if (connectivity.isOnline) {
+        const remoteRes = await upsertRemoteSubscription({
+          supabaseUrl: resolved.supabaseUrl,
+          supabaseAnonKey: resolved.supabaseAnonKey,
+          accessToken: stateRef.current.settings.syncConfig?.supabaseAccessToken,
+          subscription: created,
+          ownerUserId: resolveOwnerUserId(stateRef.current),
+        });
+        if (!remoteRes.ok) {
+          const msg = remoteRes.error || 'تعذر تسجيل الاشتراك على السحابة.';
+          pushToast('error', msg);
+          return { ok: false, error: msg };
+        }
+      }
       setState((prev) => ({
         ...prev,
         subscriptions: [created, ...prev.subscriptions],
@@ -10539,16 +11343,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...prev.auditLogs,
         ],
       }));
-      if (connectivity.isOnline) {
-        void upsertRemoteSubscription({
-          supabaseUrl: resolved.supabaseUrl,
-          supabaseAnonKey: resolved.supabaseAnonKey,
-          accessToken: state.settings.syncConfig?.supabaseAccessToken,
-          subscription: created,
-          ownerUserId: resolveOwnerUserId(state),
-        });
-      }
-      pushToast('success', `تم فتح اشتراك "${created.officeName}" بنجاح.`);
+      pushToast('success', `تم فتح اشتراك "${created.officeName}" وتأكيده على السحابة.`);
     }
     return { ok: true };
   };
@@ -10673,22 +11468,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return { ok: true, subscription: created, cloudProvisioned };
   };
 
-  const renewSubscription = (id: string, extraDays: number, fee: number) => {
+  const renewSubscription: StoreContextValue['renewSubscription'] = async (id, extraDays, fee) => {
     if (!isOwnerPortal && !isPlatformOwnerSession) {
       return { ok: false, error: 'إدارة الاشتراكات متاحة لمطور المنصة فقط.' };
     }
     const actorUser: UserAccount = currentUser || {
       id: 'owner-portal',
-      username: state.ownerConfig.ownerName,
+      username: stateRef.current.ownerConfig.ownerName,
       password: '',
-      fullName: state.ownerConfig.ownerName,
+      fullName: stateRef.current.ownerConfig.ownerName,
       role: 'admin',
       branchId: 'all',
       phone: '',
       isActive: true,
       createdAt: new Date().toISOString(),
     };
-    const sub = state.subscriptions.find((s) => s.id === id);
+    const sub = stateRef.current.subscriptions.find((s) => s.id === id);
     if (!sub) return { ok: false, error: 'الاشتراك غير موجود.' };
     const baseDate = sub.endDate >= todayIso ? sub.endDate : todayIso;
     const nextEnd = addDaysToIso(baseDate, extraDays);
@@ -10700,6 +11495,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       status: 'active',
       plan: extraDays >= 360 ? 'annual' : extraDays >= 180 ? 'semi_annual' : extraDays >= 28 ? 'monthly' : 'trial',
     };
+    if (connectivity.isOnline) {
+      const resolved = resolveSupabaseConfig(stateRef.current.settings.syncConfig);
+      const remoteRes = await upsertRemoteSubscription({
+        supabaseUrl: resolved.supabaseUrl,
+        supabaseAnonKey: resolved.supabaseAnonKey,
+        accessToken: stateRef.current.settings.syncConfig?.supabaseAccessToken,
+        subscription: updatedSub,
+        ownerUserId: resolveOwnerUserId(stateRef.current),
+      });
+      if (!remoteRes.ok) {
+        const msg = remoteRes.error || 'تعذر تأكيد تجديد الاشتراك على السحابة.';
+        pushToast('error', msg);
+        return { ok: false, error: msg };
+      }
+    }
     setState((prev) => ({
       ...prev,
       subscriptions: prev.subscriptions.map((s) => (s.id === id ? updatedSub : s)),
@@ -10717,39 +11527,45 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev.auditLogs,
       ],
     }));
-    if (connectivity.isOnline) {
-      const resolved = resolveSupabaseConfig(state.settings.syncConfig);
-      void upsertRemoteSubscription({
-        supabaseUrl: resolved.supabaseUrl,
-        supabaseAnonKey: resolved.supabaseAnonKey,
-        accessToken: state.settings.syncConfig?.supabaseAccessToken,
-        subscription: updatedSub,
-        ownerUserId: resolveOwnerUserId(state),
-      });
-    }
-    pushToast('success', `تم تجديد اشتراك "${sub.officeName}" حتى ${nextEnd}.`);
+    pushToast('success', `تم تجديد اشتراك "${sub.officeName}" حتى ${nextEnd} وتأكيده على السحابة.`);
     return { ok: true };
   };
 
-  const toggleSubscriptionStatus = (id: string) => {
+  const toggleSubscriptionStatus: StoreContextValue['toggleSubscriptionStatus'] = async (id) => {
     if (!isOwnerPortal && !isPlatformOwnerSession) {
       return { ok: false, error: 'إدارة الاشتراكات متاحة لمطور المنصة فقط.' };
     }
     const actorUser: UserAccount = currentUser || {
       id: 'owner-portal',
-      username: state.ownerConfig.ownerName,
+      username: stateRef.current.ownerConfig.ownerName,
       password: '',
-      fullName: state.ownerConfig.ownerName,
+      fullName: stateRef.current.ownerConfig.ownerName,
       role: 'admin',
       branchId: 'all',
       phone: '',
       isActive: true,
       createdAt: new Date().toISOString(),
     };
-    const sub = state.subscriptions.find((s) => s.id === id);
+    const sub = stateRef.current.subscriptions.find((s) => s.id === id);
     if (!sub) return { ok: false, error: 'الاشتراك غير موجود.' };
-    const nextStatus: ClientSubscription['status'] = sub.status === 'active' ? 'suspended' : 'active';
+    const nextStatus: ClientSubscription['status'] =
+      sub.status === 'active' || sub.status === 'trial' ? 'suspended' : 'active';
     const updatedSub: ClientSubscription = { ...sub, status: nextStatus };
+    if (connectivity.isOnline) {
+      const resolved = resolveSupabaseConfig(stateRef.current.settings.syncConfig);
+      const remoteRes = await upsertRemoteSubscription({
+        supabaseUrl: resolved.supabaseUrl,
+        supabaseAnonKey: resolved.supabaseAnonKey,
+        accessToken: stateRef.current.settings.syncConfig?.supabaseAccessToken,
+        subscription: updatedSub,
+        ownerUserId: resolveOwnerUserId(stateRef.current),
+      });
+      if (!remoteRes.ok) {
+        const msg = remoteRes.error || 'تعذر تغيير حالة الاشتراك على السحابة.';
+        pushToast('error', msg);
+        return { ok: false, error: msg };
+      }
+    }
     setState((prev) => ({
       ...prev,
       subscriptions: prev.subscriptions.map((s) => (s.id === id ? updatedSub : s)),
@@ -10767,17 +11583,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev.auditLogs,
       ],
     }));
-    if (connectivity.isOnline) {
-      const resolved = resolveSupabaseConfig(state.settings.syncConfig);
-      void upsertRemoteSubscription({
-        supabaseUrl: resolved.supabaseUrl,
-        supabaseAnonKey: resolved.supabaseAnonKey,
-        accessToken: state.settings.syncConfig?.supabaseAccessToken,
-        subscription: updatedSub,
-        ownerUserId: resolveOwnerUserId(state),
-      });
-    }
-    pushToast('info', nextStatus === 'suspended' ? `تم إيقاف اشتراك "${sub.officeName}".` : `تم تفعيل اشتراك "${sub.officeName}".`);
+    pushToast(
+      'info',
+      nextStatus === 'suspended'
+        ? `تم إيقاف اشتراك "${sub.officeName}" وتأكيد التحديث على السحابة.`
+        : `تم تفعيل اشتراك "${sub.officeName}" وتأكيد التحديث على السحابة.`
+    );
     return { ok: true };
   };
 
@@ -13159,8 +13970,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   // --- Settings & Backup ---
   const updateSettings = (partial: Partial<AppSettings>) => {
     const keys = Object.keys(partial);
+    const onlyOwnDashboardLayout = () => {
+      if (!currentUser || !partial.userDashboardLayouts) return false;
+      const prevMap = state.settings.userDashboardLayouts || {};
+      const nextMap = partial.userDashboardLayouts;
+      const allKeys = new Set([...Object.keys(prevMap), ...Object.keys(nextMap)]);
+      for (const uid of allKeys) {
+        if (uid === currentUser.id) continue;
+        if (prevMap[uid] !== nextMap[uid]) return false;
+      }
+      return true;
+    };
     const isPersonalUiPrefOnly =
-      keys.length > 0 && keys.every((k) => k === 'theme' || k === 'fontSize' || k === 'uiDensity' || k === 'cardRadius');
+      keys.length > 0 &&
+      keys.every(
+        (k) =>
+          k === 'theme' ||
+          k === 'fontSize' ||
+          k === 'uiDensity' ||
+          k === 'cardRadius' ||
+          k === 'dashboardShortcutIds' ||
+          k === 'customDashboardButtons' ||
+          (k === 'userDashboardLayouts' && onlyOwnDashboardLayout())
+      );
     if (currentUser && !isPersonalUiPrefOnly && !hasPermission(currentUser, 'canManageSettings')) {
       pushToast('error', 'لا تملك صلاحية تعديل إعدادات النظام العامة.');
       return;
@@ -13181,6 +14013,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!targetWh) return { ok: false, error: 'يرجى اختيار المخزن المستلم.' };
     if (!hasBranchPermission(currentUser, targetWh.branchId, 'canManageWarehouses')) {
       return { ok: false, error: 'لا تملك صلاحية إدارة السندات المخزنية في هذا الفرع.' };
+    }
+    if (!canUserUseWarehouse(targetWh, currentUser)) {
+      return { ok: false, error: `لا تملك صلاحية الإدخال إلى المخزن "${targetWh.name}".` };
+    }
+    if (input.kind === 'branch_dispatch' && input.sourceWarehouseId) {
+      const srcWh = state.warehouses.find((w) => w.id === input.sourceWarehouseId);
+      if (srcWh && !canUserUseWarehouse(srcWh, currentUser)) {
+        return { ok: false, error: `لا تملك صلاحية الصرف من المخزن "${srcWh.name}".` };
+      }
     }
 
     const builtLines: WarehouseEntryLine[] = [];
@@ -15714,6 +16555,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         decideBranchApproval,
         createDailyShiftClosing,
         transferCustomer,
+        receiveCustomerTransfer,
+        cancelCustomerTransfer,
         createStockRequest,
         respondToStockRequest,
         confirmStockRequestReceipt,
@@ -15746,10 +16589,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         saveAccount,
         deleteAccount,
         archiveAccount,
+        executeYearEndClosing,
         saveCashbox,
         saveBudget,
         deleteBudget,
         saveBranch,
+        setBranchDefaults,
+        updateUserResourceLinks,
         deleteBranch,
         generateBranchOneTimeToken,
         regenerateBranchJoinKey,

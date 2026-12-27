@@ -132,7 +132,16 @@ test('validateItemSaveGuard, validateCustomerSaveGuard, and validateSupplierSave
     branchId: 'br-sanaa',
     customers: state.customers,
   });
-  assert.equal(dupCustPhone.ok, false);
+  assert.equal(dupCustPhone.ok, true);
+  assert.ok(dupCustPhone.warning && dupCustPhone.warning.includes('مشترك'));
+
+  const dupCustName = validateCustomerSaveGuard({
+    name: state.customers.find((c) => c.branchId === 'br-sanaa')?.name || '',
+    phone: '779999000',
+    branchId: 'br-sanaa',
+    customers: state.customers,
+  });
+  assert.equal(dupCustName.ok, false);
 
   const dupSupp = validateSupplierSaveGuard({
     name: 'شركة الرواد الدولية لاستيراد المبيدات',

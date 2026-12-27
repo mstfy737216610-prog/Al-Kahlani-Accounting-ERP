@@ -289,6 +289,20 @@ export function NumberingStudioPanel() {
               />
               <span>استخدام المقطع المختصر للفرع داخل الفواتير (مثلاً: 1 أو 01 بدلاً من الرمز الكامل)</span>
             </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="global-branch-seq-toggle"
+                checked={cfg.globalSequenceAcrossBranches !== false}
+                onChange={(e) =>
+                  patchConfig({ globalSequenceAcrossBranches: e.target.checked })
+                }
+                className="accent-emerald-600"
+              />
+              <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                ترقيم موحّد لكل المؤسسة مع رمز الفرع (مثلاً: BR01-0001 ثم BR02-0002 لمنع التكرار)
+              </span>
+            </label>
           </div>
 
           <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">

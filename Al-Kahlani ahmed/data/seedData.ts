@@ -76,6 +76,7 @@ export function createCleanInitialState(): AppState {
       { id: 'acc-104', code: '1104', name: 'المخزون السلعي', category: 'asset', parentId: 'acc-110', branchId: null, balance: 0, isSystem: true },
       { id: 'acc-105', code: '1105', name: 'عُهد وسُلف الموظفين', category: 'asset', parentId: 'acc-110', branchId: null, balance: 0, isSystem: true },
       { id: 'acc-106', code: '1106', name: 'حساب وسيط التحويلات المخزنية', category: 'asset', parentId: 'acc-110', branchId: null, balance: 0, isSystem: true },
+      { id: 'acc-119-interbranch', code: '1119', name: 'جاري الفروع وتحويلات نقدية بينية', category: 'asset', parentId: 'acc-110', branchId: null, balance: 0, isSystem: true },
       { id: 'acc-120', code: '12', name: 'الأصول الثابتة', category: 'asset', parentId: 'acc-100', branchId: null, balance: 0, isSystem: true, isGroup: true },
       { id: 'acc-121', code: '1201', name: 'الأثاث وتجهيزات المكاتب', category: 'asset', parentId: 'acc-120', branchId: null, balance: 0, isSystem: true },
       { id: 'acc-122', code: '1202', name: 'السيارات ووسائل النقل والمعدات', category: 'asset', parentId: 'acc-120', branchId: null, balance: 0, isSystem: true },
@@ -199,7 +200,7 @@ export function createCleanInitialState(): AppState {
       fontSize: 'md',
       customUnits: [],
       customItemGroups: [],
-      numbering: buildSmartNumberingFromPreset('simple_sequential'),
+      numbering: buildSmartNumberingFromPreset('erp_standard'),
       syncConfig: {
         orgId: 'ORG-ALK-MAIN',
         orgSyncEmail: '',

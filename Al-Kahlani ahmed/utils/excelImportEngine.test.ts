@@ -97,11 +97,13 @@ test('annotateCustomerImportRows & executeCustomerExcelImportBatch auto-create u
     branchId,
   });
 
-  assert.equal(preview.uniqueCount, 3);
+  assert.equal(preview.uniqueCount, 4);
   assert.equal(preview.duplicateSystemCount, 1);
-  assert.equal(preview.duplicateFileCount, 1);
+  assert.equal(preview.duplicateFileCount, 0);
   assert.equal(preview.rows[0].duplicateStatus, 'duplicate_in_system');
-  assert.equal(preview.rows[2].duplicateStatus, 'duplicate_in_file');
+  // Row 2 shares phone with row 1 — NOT rejected, gets phoneWarning instead!
+  assert.equal(preview.rows[2].duplicateStatus, 'unique');
+  assert.equal(preview.rows[2].phoneWarning, true);
   assert.ok(preview.newGroupsToCreate.includes('تجار الجملة الكبار'));
   assert.ok(preview.newGroupsToCreate.includes('مزارع نخبة جديدة'));
   assert.ok(preview.newRegionsToCreate.includes('تعز الحوبان'));
@@ -126,8 +128,8 @@ test('annotateCustomerImportRows & executeCustomerExcelImportBatch auto-create u
     preventDuplicates: true,
   });
 
-  assert.equal(batch.skippedDuplicates, 2);
-  assert.equal(batch.createdCustomers.length, 3);
+  assert.equal(batch.skippedDuplicates, 1);
+  assert.equal(batch.createdCustomers.length, 4);
   // Two unique brand-new groups created & assigned sequential distinct codes
   assert.equal(batch.createdGroups.length, 2);
   assert.notEqual(batch.createdGroups[0].code, batch.createdGroups[1].code);
@@ -136,16 +138,16 @@ test('annotateCustomerImportRows & executeCustomerExcelImportBatch auto-create u
     ['تجار الجملة الكبار', 'مزارع نخبة جديدة']
   );
 
-  // Customers 1 and 2 (who share group 'تجار الجملة الكبار') link to the same newly created groupId!
+  // Customers sharing group 'تجار الجملة الكبار' link to the same newly created groupId!
   const grp1 = batch.createdGroups.find((g) => g.name === 'تجار الجملة الكبار')!;
   const grp2 = batch.createdGroups.find((g) => g.name === 'مزارع نخبة جديدة')!;
   assert.equal(batch.createdCustomers[0].groupId, grp1.id);
   assert.equal(batch.createdCustomers[1].groupId, grp1.id);
-  assert.equal(batch.createdCustomers[2].groupId, grp2.id);
+  assert.equal(batch.createdCustomers[3].groupId, grp2.id);
 
   // Opening balance records & journal entries created only for non-zero imported rows
-  assert.equal(batch.openingBalances.length, 2);
-  assert.equal(batch.journalEntries.length, 2);
+  assert.equal(batch.openingBalances.length, 3);
+  assert.equal(batch.journalEntries.length, 3);
 
   // Branch isolation: importing the exact same customer into Branch 2 is NOT flagged as duplicate of Branch 1
   const branch2Preview = annotateCustomerImportRows({
@@ -185,9 +187,10 @@ test('supplier & item Excel import engines filter system/file duplicates accurat
     existingSuppliers: [existingSup],
     branchId,
   });
-  assert.equal(supPreview.uniqueCount, 1);
+  assert.equal(supPreview.uniqueCount, 2);
   assert.equal(supPreview.duplicateSystemCount, 1);
-  assert.equal(supPreview.duplicateFileCount, 1);
+  assert.equal(supPreview.duplicateFileCount, 0);
+  assert.equal(supPreview.rows[2].phoneWarning, true);
 
   const supBatch = executeSupplierExcelImportBatch({
     rows: supRows,
@@ -203,8 +206,8 @@ test('supplier & item Excel import engines filter system/file duplicates accurat
     actorName: 'المدير',
     preventDuplicates: true,
   });
-  assert.equal(supBatch.createdSuppliers.length, 1);
-  assert.equal(supBatch.skippedDuplicates, 2);
+  assert.equal(supBatch.createdSuppliers.length, 2);
+  assert.equal(supBatch.skippedDuplicates, 1);
 
   const existingItem = {
     ...state.items[0],
@@ -393,4 +396,97 @@ test('supplier Excel import creates balanced journal entries and item import sup
   assert.equal(created.extraUnits?.[0].sellPrice, 17000);
   assert.ok(itemBatch.addedUnits.includes('كرتون'));
 });
+
+test('NFKC cleans Arabic presentation forms, colliding Excel codes auto-reassign, and cash transfer posts to 1119 (never bank 1102)', async () => {
+  const { normalizeArabicText, cleanDisplayArabicText } = await import('./erpHelpers');
+  const { buildJournalEntryFromCashTransfer } = await import('./journalEngine');
+
+  assert.equal(cleanDisplayArabicText('ﺍﺑﺮﺍﻫﻴﻢ   ﺍﺣﻤﺪ'), 'ابراهيم احمد');
+  assert.equal(normalizeArabicText('ﺍﺑﺮﺍﻫﻴﻢ أَحْمَد'), 'ابراهيم احمد');
+
+  const state = createCleanInitialState();
+  const branchId = state.branches[0].id;
+  const branch = state.branches[0];
+  const cfg = getResolvedNumbering(state.settings);
+  const existingCustomer = {
+    ...state.customers[0],
+    id: 'cus-code-1',
+    branchId,
+    code: '1',
+    name: 'علي محمد',
+    phone: '777000111',
+  };
+
+  // Same explicit code '1' with completely different name -> MUST import with a new auto-generated code
+  const preview = annotateCustomerImportRows({
+    rows: [
+      {
+        explicitCode: '1',
+        name: 'ﺍﺑﺮﺍﻫﻴﻢ سعيد',
+        phone: '777000222',
+        regionName: 'صنعاء',
+        groupName: 'عام',
+        openingBalance: 0,
+        notes: '',
+      },
+    ],
+    existingCustomers: [existingCustomer],
+    existingGroups: state.customerGroups,
+    existingRegions: state.regions,
+    branchId,
+  });
+  assert.equal(preview.uniqueCount, 1);
+  assert.equal(preview.rows[0].duplicateStatus, 'unique');
+  assert.equal(preview.rows[0].codeWarning, true);
+  assert.equal(preview.rows[0].name, 'ابراهيم سعيد');
+
+  const batch = executeCustomerExcelImportBatch({
+    rows: preview.rows,
+    branch,
+    branchId,
+    branchIndex: 1,
+    existingCustomers: [existingCustomer],
+    existingGroups: state.customerGroups,
+    existingRegions: state.regions,
+    accounts: state.accounts,
+    existingJournalEntries: [],
+    numberingConfig: cfg,
+    currencySymbol: 'ر.ي',
+    todayIso: '2026-05-01',
+    nowIso: '2026-05-01T10:00:00.000Z',
+    ownerUserId: 'usr-admin',
+    actor: { id: 'usr-admin', fullName: 'المدير' },
+    preventDuplicates: true,
+  });
+  assert.equal(batch.createdCustomers.length, 1);
+  assert.notEqual(batch.createdCustomers[0].code, '1');
+
+  // Cash transfer between branches must debit inter-branch clearing 1119 (NOT bank 1102 / acc-103)
+  const je = buildJournalEntryFromCashTransfer({
+    transfer: {
+      id: 'tr-test-1',
+      transferNumber: 'TR-1',
+      fromBranchId: branchId,
+      toBranchId: 'br-hodeidah',
+      fromCashboxId: 'cb-1',
+      toCashboxId: 'cb-2',
+      amount: 10000,
+      date: '2026-05-01',
+      status: 'in_transit',
+      createdAt: '2026-05-01T10:00:00.000Z',
+      updatedAt: '2026-05-01T10:00:00.000Z',
+      createdByName: 'المدير',
+      notes: '',
+    } as never,
+    accounts: state.accounts,
+    existingEntries: [],
+    actor: { id: 'usr-admin', fullName: 'المدير' },
+  });
+  assert.ok(je);
+  const debitLine = je!.lines.find((l) => l.debit > 0)!;
+  assert.equal(debitLine.accountCode, '1119');
+  assert.notEqual(debitLine.accountId, 'acc-103');
+  assert.notEqual(debitLine.accountCode, '1102');
+});
+
 

@@ -207,6 +207,8 @@ export function AdminView() {
   const [phone, setPhone] = useState('');
   const [userIsActive, setUserIsActive] = useState(true);
   const [userNotes, setUserNotes] = useState('');
+  const [allowedWarehouseIds, setAllowedWarehouseIds] = useState<string[]>([]);
+  const [allowedCashboxIds, setAllowedCashboxIds] = useState<string[]>([]);
   const [selectedConfigBranchId, setSelectedConfigBranchId] = useState(defaultBranchId);
   const [branchAssignments, setBranchAssignments] = useState<Record<string, BranchRoleAssignment>>(
     () =>
@@ -264,6 +266,8 @@ export function AdminView() {
     setPhone(u.phone);
     setUserIsActive(u.isActive !== false);
     setUserNotes(u.notes || '');
+    setAllowedWarehouseIds(Array.isArray(u.allowedWarehouseIds) ? u.allowedWarehouseIds : []);
+    setAllowedCashboxIds(Array.isArray(u.allowedCashboxIds) ? u.allowedCashboxIds : []);
 
     // Build complete map for existing assigned branches
     const map: Record<string, BranchRoleAssignment> = {};
@@ -300,6 +304,8 @@ export function AdminView() {
     setPhone('');
     setUserIsActive(true);
     setUserNotes('');
+    setAllowedWarehouseIds([]);
+    setAllowedCashboxIds([]);
     setSelectedConfigBranchId(firstBr);
     setBranchAssignments(
       firstBr
@@ -465,6 +471,8 @@ export function AdminView() {
       canPrintDocuments: role === 'admin' ? true : homeAssign.canPrintDocuments,
       canTransferStock: role === 'admin' ? true : homeAssign.canTransferStock,
       canPostLedgerTransferOpening: role === 'admin' ? true : homeAssign.canPostLedgerTransferOpening,
+      allowedWarehouseIds: role === 'admin' ? undefined : allowedWarehouseIds.length ? allowedWarehouseIds : undefined,
+      allowedCashboxIds: role === 'admin' ? undefined : allowedCashboxIds.length ? allowedCashboxIds : undefined,
     });
     if (!res.ok && res.error) {
       pushToast('error', res.error);
@@ -872,6 +880,86 @@ export function AdminView() {
                         </div>
                       );
                     })}
+                  </div>
+                </div>
+
+                {/* Linked Warehouses & Cashboxes Access Controls */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <div className="text-[11px] font-bold text-slate-800 dark:text-slate-200">
+                      المخازن المسموح للمستخدم بها ({allowedWarehouseIds.length === 0 ? 'الكل' : `${allowedWarehouseIds.length}/${state.warehouses.length}`})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {state.warehouses.map((wh) => {
+                        const checked = allowedWarehouseIds.includes(wh.id);
+                        const br = state.branches.find((b) => b.id === wh.branchId);
+                        return (
+                          <label
+                            key={wh.id}
+                            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] cursor-pointer ${
+                              checked
+                                ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-500 text-sky-900 dark:text-sky-200 font-bold'
+                                : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setAllowedWarehouseIds((prev) =>
+                                  e.target.checked
+                                    ? Array.from(new Set([...prev, wh.id]))
+                                    : prev.filter((id) => id !== wh.id)
+                                );
+                              }}
+                              className="accent-sky-600"
+                            />
+                            <span>{wh.name}{br ? ` (${br.name})` : ''}</span>
+                          </label>
+                        );
+                      })}
+                      {state.warehouses.length === 0 && (
+                        <span className="text-[11px] text-slate-400">لا توجد مخازن معرفة بعد.</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <div className="text-[11px] font-bold text-slate-800 dark:text-slate-200">
+                      الصناديق المسموح للمستخدم بها ({allowedCashboxIds.length === 0 ? 'الكل' : `${allowedCashboxIds.length}/${state.cashboxes.length}`})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {state.cashboxes.map((cb) => {
+                        const checked = allowedCashboxIds.includes(cb.id);
+                        const br = state.branches.find((b) => b.id === cb.branchId);
+                        return (
+                          <label
+                            key={cb.id}
+                            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] cursor-pointer ${
+                              checked
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-500 text-emerald-900 dark:text-emerald-200 font-bold'
+                                : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setAllowedCashboxIds((prev) =>
+                                  e.target.checked
+                                    ? Array.from(new Set([...prev, cb.id]))
+                                    : prev.filter((id) => id !== cb.id)
+                                );
+                              }}
+                              className="accent-emerald-600"
+                            />
+                            <span>{cb.name}{br ? ` (${br.name})` : ''}</span>
+                          </label>
+                        );
+                      })}
+                      {state.cashboxes.length === 0 && (
+                        <span className="text-[11px] text-slate-400">لا توجد صناديق معرفة بعد.</span>
+                      )}
+                    </div>
                   </div>
                 </div>
 

@@ -15,6 +15,7 @@ import { computeCustomerAgingAndOverdue, daysPastDueLocal } from './customerAgin
 import { verifyAuditHashChain } from './alertsOversightEngine';
 import { hasPermission } from './erpHelpers';
 import { isCustomerInUserScope } from './rbacNumbering';
+import { computeBalanceSheet } from './journalEngine';
 import { formatMoney, roundMoney } from './rules';
 
 export type AlertsCenterTab =
@@ -860,6 +861,112 @@ export function buildFullAlertsCenter(params: {
   }
 
   // =========================================================================
+  // 5b. Smart Owner Alerts: Below-Cost Sales & Balance Sheet Imbalance
+  // =========================================================================
+  if (isAdmin || isManager) {
+    const itemCostMap = new Map((state.items || []).map((it) => [it.id, it]));
+    for (const inv of state.invoices || []) {
+      if (inv.type !== 'sale') continue;
+      if (inv.status === 'cancelled' || inv.status === 'void' || inv.status === 'draft') continue;
+      if (inv.syncFlag === 2) continue;
+      if (!inBranchScope(inv.branchId)) continue;
+      let totalLoss = 0;
+      const lossItems: string[] = [];
+      for (const ln of inv.lines || []) {
+        const it = itemCostMap.get(ln.itemId);
+        const factor = Math.max(1, Number(ln.packFactor ?? 1) || 1);
+        const unitCost =
+          Number(ln.costPrice ?? 0) > 0
+            ? Number(ln.costPrice)
+            : Number(it?.costPrice ?? 0) * factor;
+        const unitPrice = Number(ln.unitPrice ?? 0);
+        const qty = Number(ln.quantity ?? 0);
+        if (unitCost > 0 && qty > 0 && unitPrice < unitCost - 0.01) {
+          totalLoss += (unitCost - unitPrice) * qty;
+          if (ln.itemName || it?.name) lossItems.push(ln.itemName || it!.name);
+        }
+      }
+      totalLoss = roundMoney(totalLoss);
+      if (totalLoss <= 0.01) continue;
+      const alertKey = `below_cost_sale:${inv.id}`;
+      const action = actionMap.get(alertKey);
+      const lc = resolveAlertLifecycle({
+        action,
+        todayIso,
+        baseSeverity: totalLoss >= 1000 ? 'critical' : 'warning',
+        stillOverdueAmount: totalLoss,
+      });
+      pushItem({
+        alertKey,
+        category: 'below_cost_sale',
+        severity: lc.severity,
+        effectiveStatus: lc.effectiveStatus,
+        isBrokenPromise: false,
+        isDueToday: lc.isDueToday,
+        branchId: inv.branchId,
+        branchName: branchMap.get(inv.branchId) || 'فرع',
+        entityId: inv.id,
+        entityName: inv.invoiceNumber,
+        title: `بيع بأقل من التكلفة: ${inv.invoiceNumber}`,
+        detail: `العميل: ${inv.partyName || '—'} · الأصناف: ${lossItems.slice(0, 3).join('، ')} · خسارة مقدّرة: ${formatMoney(totalLoss, symbol)}`,
+        amount: totalLoss,
+        daysOverdue: 0,
+        date: (inv.date || todayIso).slice(0, 10),
+        snoozeUntil: action?.snoozeUntil,
+        resolutionNote: action?.resolutionNote,
+        dismissReason: action?.dismissReason,
+        handledBy: action?.handledBy,
+        handledAt: action?.handledAt,
+        targetNav: 'sales',
+        targetRecordId: inv.id,
+      });
+    }
+
+    const bs = computeBalanceSheet({
+      state,
+      branchId: effectiveBranch,
+      asOfDate: todayIso,
+    });
+    if (!bs.isBalanced) {
+      const alertKey = `balance_sheet_imbalance:${effectiveBranch}`;
+      const action = actionMap.get(alertKey);
+      const lc = resolveAlertLifecycle({
+        action,
+        todayIso,
+        baseSeverity: 'critical',
+        stillOverdueAmount: Math.abs(bs.balanceDifference),
+      });
+      const firstDiag = bs.diagnostics[0];
+      pushItem({
+        alertKey,
+        category: 'balance_sheet_imbalance',
+        severity: lc.severity,
+        effectiveStatus: lc.effectiveStatus,
+        isBrokenPromise: false,
+        isDueToday: true,
+        branchId: effectiveBranch === 'all' ? state.branches[0]?.id || 'all' : effectiveBranch,
+        branchName: effectiveBranch === 'all' ? 'كافة الفروع' : branchMap.get(effectiveBranch) || 'فرع',
+        entityId: alertKey,
+        entityName: 'الميزانية العمومية',
+        title: `فارق في الميزانية العمومية (${formatMoney(Math.abs(bs.balanceDifference), symbol)})`,
+        detail: firstDiag
+          ? `${firstDiag.label}: ${firstDiag.detail}`
+          : 'راجع تقارير الميزانية العمومية والقيود غير المرحّلة.',
+        amount: Math.abs(bs.balanceDifference),
+        daysOverdue: 0,
+        date: todayIso,
+        snoozeUntil: action?.snoozeUntil,
+        resolutionNote: action?.resolutionNote,
+        dismissReason: action?.dismissReason,
+        handledBy: action?.handledBy,
+        handledAt: action?.handledAt,
+        targetNav: 'reports',
+        targetTab: 'balance_sheet',
+      });
+    }
+  }
+
+  // =========================================================================
   // 6. Auto-archive resolved/dismissed actions whose entity cleared up
   // =========================================================================
   for (const act of state.alertActions || []) {
@@ -969,7 +1076,13 @@ export function matchesAlertTab(item: UnifiedAlertItem, tab: AlertsCenterTab): b
           item.category === 'stock_shortage')
       );
     case 'sync_audit':
-      return !isClosed && (item.category === 'sync_health' || item.category === 'audit_tamper');
+      return (
+        !isClosed &&
+        (item.category === 'sync_health' ||
+          item.category === 'audit_tamper' ||
+          item.category === 'below_cost_sale' ||
+          item.category === 'balance_sheet_imbalance')
+      );
     case 'snoozed':
       return item.effectiveStatus === 'snoozed';
     case 'closed':

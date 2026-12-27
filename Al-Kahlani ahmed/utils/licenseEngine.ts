@@ -1076,6 +1076,7 @@ export function validateCloudSyncGrantToken(params: {
 export function isCloudSyncAllowedForSubscriber(params: {
   subscriptionMode?: 'cloud_and_drive' | 'drive_only';
   cloudSyncGrant?: { token?: string; enabled?: boolean; expiresAt?: string } | null;
+  serverSubscriptionConfirmed?: boolean;
   currentDeviceFingerprint: string;
   todayIso: string;
   lastSeenEpochDay?: number | null;
@@ -1089,6 +1090,12 @@ export function isCloudSyncAllowedForSubscriber(params: {
 } {
   if (params.isPlatformOwner) {
     return { allowed: true, reason: 'وضع مطوّر المنصة.' };
+  }
+  if (params.subscriptionMode === 'cloud_and_drive' && params.serverSubscriptionConfirmed) {
+    return {
+      allowed: true,
+      reason: 'المزامنة السحابية مفعّلة ومؤكدة من خادم الاشتراكات.',
+    };
   }
   const grant = params.cloudSyncGrant;
   if (grant?.enabled && grant.token) {

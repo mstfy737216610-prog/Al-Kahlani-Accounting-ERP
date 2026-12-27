@@ -31,6 +31,8 @@ const ARABIC_INDIC_MAP: Record<string, string> = {
 export function normalizeArabic(input: string | null | undefined): string {
   if (!input) return '';
   return String(input)
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '') // diacritics + tatweel
     .replace(/[أإآٱ]/g, 'ا')
     .replace(/ة/g, 'ه')

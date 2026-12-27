@@ -453,7 +453,8 @@ test('Excel summary rows, COA cycles, honest Balance Sheet, unit trace, PBKDF2, 
     unknown_extra_col: 'drop-me',
   });
   assert.equal('unknown_extra_col' in cleanedAcc, false);
-  assert.equal(cleanedAcc.global_id, 'acc-x');
+  assert.match(String(cleanedAcc.global_id), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.notEqual(cleanedAcc.global_id, 'acc-x');
   assert.equal(cleanedAcc.balance, 0);
   assert.equal(cleanedAcc.category, 'asset');
 });

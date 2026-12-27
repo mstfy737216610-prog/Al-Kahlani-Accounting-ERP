@@ -134,12 +134,15 @@ export function AutocompleteSelect({
           onFocus={() => {
             if (!disabled) setOpen(true);
           }}
+          onClick={() => {
+            if (!disabled && !open) setOpen(true);
+          }}
           onChange={(e) => {
             setQuery(e.target.value);
             if (!open) setOpen(true);
           }}
           onKeyDown={handleKeyDown}
-          className={`w-full ${label ? 'h-9 text-xs' : 'h-8 text-xs'} pr-8 pl-12 bg-white dark:bg-slate-900 border border-[#7a9cc4] dark:border-slate-600 rounded-[2px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:bg-[#fffde7] dark:focus:bg-slate-900 focus:border-[#1b59a3] disabled:opacity-50 transition-colors`}
+          className={`w-full ${label ? 'h-9 text-xs' : 'h-8 text-xs'} pr-8 pl-12 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 dark:focus:border-sky-400 disabled:opacity-50 transition-colors`}
         />
         <div className="absolute left-1 flex items-center gap-0.5">
           {value && !disabled && (
@@ -172,7 +175,7 @@ export function AutocompleteSelect({
       {open && !disabled && (
         <ul
           role="listbox"
-          className="absolute z-40 mt-0.5 w-full max-h-64 overflow-y-auto bg-white dark:bg-slate-900 border border-[#6f93bd] dark:border-slate-600 rounded-[2px] shadow-lg py-0.5"
+          className="absolute z-50 mt-1 w-full max-h-64 overflow-y-auto bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg shadow-xl py-0.5"
         >
           {query.trim() && filtered.length > 0 && (
             <li className="px-2.5 py-1 text-[10px] font-bold text-[#154682] dark:text-sky-300 bg-[#edf4fc] dark:bg-slate-800 border-b border-[#cddbeb] dark:border-slate-700">
@@ -195,11 +198,12 @@ export function AutocompleteSelect({
                       e.preventDefault();
                       selectOption(opt);
                     }}
+                    onClick={() => selectOption(opt)}
                     onMouseEnter={() => setHighlightIndex(idx)}
-                    className={`w-full text-right px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs border-b border-slate-100 dark:border-slate-800 last:border-b-0 transition-colors ${
+                    className={`w-full text-right px-2.5 py-2 flex items-center justify-between gap-2 text-xs border-b border-slate-100 dark:border-slate-800 last:border-b-0 transition-colors cursor-pointer ${
                       isActive
-                        ? 'bg-[#1f70c7] text-white'
-                        : 'text-slate-800 dark:text-slate-200'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                     } ${isSelected ? 'font-bold' : ''}`}
                   >
                     <div className="min-w-0">

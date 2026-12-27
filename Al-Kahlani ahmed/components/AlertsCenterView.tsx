@@ -96,6 +96,7 @@ export function AlertsCenterView() {
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [showFilters, setShowFilters] = useState(false);
+  const [showReadAlerts, setShowReadAlerts] = useState(false);
   const [readAlertKeys, setReadAlertKeys] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(`alkahlani_read_alert_keys_${currentUser?.id || 'anon'}`);
@@ -170,9 +171,15 @@ export function AlertsCenterView() {
 
   const tabCounts = useMemo(() => computeAlertsTabCounts(allAlerts), [allAlerts]);
 
+  const hiddenReadCount = useMemo(() => {
+    if (activeTab === 'closed') return 0;
+    return allAlerts.filter((item) => matchesAlertTab(item, activeTab) && readKeySet.has(item.alertKey)).length;
+  }, [allAlerts, activeTab, readKeySet]);
+
   const filteredAlerts = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = allAlerts.filter((item) => {
+      if (activeTab !== 'closed' && !showReadAlerts && readKeySet.has(item.alertKey)) return false;
       if (!matchesAlertTab(item, activeTab)) return false;
       if (severityFilter !== 'all' && item.severity !== severityFilter) return false;
       if (assigneeFilter !== 'all' && item.assignedToUserId !== assigneeFilter) return false;
@@ -189,6 +196,8 @@ export function AlertsCenterView() {
     return sortAlerts(list, sortMode);
   }, [
     allAlerts,
+    readKeySet,
+    showReadAlerts,
     activeTab,
     severityFilter,
     assigneeFilter,
@@ -417,6 +426,16 @@ export function AlertsCenterView() {
             <span className="px-2 py-0.5 rounded-[2px] border border-slate-200 bg-slate-50 dark:bg-slate-800 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-bold">
               إجمالي المتأخرات: <span className="font-mono">{formatMoney(totalOverdueAmount, symbol)}</span>
             </span>
+            {(hiddenReadCount > 0 || showReadAlerts) && (
+              <button
+                type="button"
+                data-testid="alerts-toggle-read-btn"
+                onClick={() => setShowReadAlerts((prev) => !prev)}
+                className="px-2 py-0.5 rounded-[2px] border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold cursor-pointer"
+              >
+                {showReadAlerts ? 'إخفاء المقروءة' : `إظهار المقروءة (${hiddenReadCount})`}
+              </button>
+            )}
             <button
               type="button"
               data-testid="alerts-mark-all-read-btn"

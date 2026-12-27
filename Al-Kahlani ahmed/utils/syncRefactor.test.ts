@@ -65,12 +65,14 @@ test('runCloudSyncAll uses ?on_conflict=id and dual-key DELETE query', async () 
   assert.ok(upsertCall.url.includes('?on_conflict=id'), `Expected ?on_conflict=id, got: ${upsertCall.url}`);
   assert.equal(upsertCall.url.includes('on_conflict=global_id'), false);
 
-  const deleteCall = calls.find((c) => c.method === 'DELETE' && c.url.includes('/rest/v1/customers'));
-  assert.ok(deleteCall, 'Expected DELETE call for customers');
+  const patchDeleteCall = calls.find((c) => c.method === 'PATCH' && c.url.includes('/rest/v1/customers'));
+  assert.ok(patchDeleteCall, 'Expected soft-delete PATCH call for customers');
   assert.ok(
-    deleteCall.url.includes('or=(global_id.eq.gid-cust-del-1,id.eq.cust-del-1)'),
-    `Expected dual global_id/id DELETE filter, got: ${deleteCall.url}`
+    patchDeleteCall.url.includes('id=eq.cust-del-1'),
+    `Expected single id=eq filter, got: ${patchDeleteCall.url}`
   );
+  assert.equal(patchDeleteCall.url.includes('or=('), false, 'Must not use duplicate PostgREST or= filters');
+  assert.equal(JSON.parse(patchDeleteCall.body || '{}').sync_flag, 2);
 });
 
 test('rebindStateOwnerUid updates userId/tenantId in entities and inside syncOutbox[].payloadJson', () => {

@@ -27,6 +27,7 @@ import { useStore } from '../context/StoreContext';
 import { DEFAULT_BRAND_LOGO } from '../assets/brandLogo';
 import {
   buildSmsUrl,
+  buildVisualBlockMessage,
   buildWhatsAppUrl,
   formatTemplateMessage,
   getBranchPrintHeader,
@@ -34,10 +35,13 @@ import {
   hasPermission,
 } from '../utils/erpHelpers';
 import {
+  filterCashboxesForUser,
   filterWarehousesForUser,
   generateNextSmartCode,
   getResolvedNumbering,
   hasBranchPermission,
+  resolveDefaultCashboxId,
+  resolveDefaultWarehouseId,
 } from '../utils/rbacNumbering';
 import { detectInvoiceAnomalyWarnings } from '../utils/alertsOversightEngine';
 import type {
@@ -59,6 +63,7 @@ import {
   roundMoney,
   scopeByBranch,
 } from '../utils/rules';
+import { buildGlobalCatalogItemsForBranch } from '../utils/masterCatalogService';
 import { AutocompleteSelect, type AutocompleteOption } from './ui/AutocompleteSelect';
 import { AdminBranchScopeBar } from './ui/AdminBranchScopeBar';
 import { SmartDateRangeBar } from './ui/SmartDateRangeBar';
@@ -143,13 +148,13 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
   const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
   const [overrideNote, setOverrideNote] = useState('');
   const [searchList, setSearchList] = useState('');
-  const [datePreset, setDatePreset] = useState<DateRangePreset>('this_month');
-  const [fromDate, setFromDate] = useState(() => resolveDateRangePreset('this_month', todayIso).fromDate);
-  const [toDate, setToDate] = useState(() => resolveDateRangePreset('this_month', todayIso).toDate);
+  const [datePreset, setDatePreset] = useState<DateRangePreset>('today');
+  const [fromDate, setFromDate] = useState(() => resolveDateRangePreset('today', todayIso).fromDate);
+  const [toDate, setToDate] = useState(() => resolveDateRangePreset('today', todayIso).toDate);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
-  const [previewPaper, setPreviewPaper] = useState<'a4' | 'a5' | 'thermal80' | 'thermal58'>(
-    () => state.settings.defaultPrintPaper || 'a4'
-  );
+  const [previewPaper, setPreviewPaper] = useState<
+    'a4' | 'a4_half_top' | 'a4_duplicate' | 'a5' | 'thermal80' | 'thermal58'
+  >(() => state.settings.defaultPrintPaper || 'a4');
   const [inspectedInvoice, setInspectedInvoice] = useState<Invoice | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [navRecordIdx, setNavRecordIdx] = useState<number>(-1);
@@ -208,14 +213,31 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
       return;
     }
     const msgCfg = getResolvedMessaging(state.settings);
-    const body = formatTemplateMessage(msgCfg.invoiceTemplate, {
-      customer: inv.partyName,
-      docNo: inv.invoiceNumber,
-      amount: formatMoney(inv.netTotal, symbol),
-      balance: formatMoney(cust?.balance ?? inv.netTotal, symbol),
-      company: state.settings.companyName,
-      phone: state.settings.phone,
-    });
+    const useCustom = Boolean(msgCfg.useCustomTemplates);
+    const body = useCustom || !msgCfg.invoiceBlocks
+      ? formatTemplateMessage(msgCfg.invoiceTemplate, {
+          customer: inv.partyName,
+          docNo: inv.invoiceNumber,
+          amount: formatMoney(inv.netTotal, symbol),
+          balance: formatMoney(cust?.balance ?? inv.netTotal, symbol),
+          company: state.settings.companyName,
+          phone: state.settings.phone,
+          date: inv.date,
+        })
+      : buildVisualBlockMessage({
+          blocks: msgCfg.invoiceBlocks,
+          kind: 'invoice',
+          headerTitle: 'فاتورة',
+          values: {
+            customerName: inv.partyName,
+            amount: formatMoney(inv.netTotal, symbol),
+            newBalance: formatMoney(cust?.balance ?? inv.netTotal, symbol),
+            docNo: inv.invoiceNumber,
+            date: inv.date,
+            company: state.settings.companyName,
+            phone: state.settings.phone,
+          },
+        });
     logCustomerMessage({
       customerId: inv.partyId,
       customerName: inv.partyName,
@@ -246,8 +268,12 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     [state.warehouses, workingBranchId, currentUser]
   );
   const branchCashboxes = useMemo(
-    () => state.cashboxes.filter((cb) => cb.branchId === workingBranchId),
-    [state.cashboxes, workingBranchId]
+    () =>
+      filterCashboxesForUser(
+        state.cashboxes.filter((cb) => cb.branchId === workingBranchId),
+        currentUser
+      ),
+    [state.cashboxes, workingBranchId, currentUser]
   );
   const branchCustomers = useMemo(
     () => state.customers.filter((c) => c.branchId === workingBranchId),
@@ -257,17 +283,31 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
     () => state.suppliers.filter((s) => s.branchId === workingBranchId),
     [state.suppliers, workingBranchId]
   );
-  const branchItems = useMemo(
-    () => state.items.filter((i) => i.branchId === workingBranchId),
-    [state.items, workingBranchId]
-  );
+  const branchItems = useMemo(() => {
+    if (state.settings.showGlobalItemCatalogInBranches === false) {
+      return state.items.filter((i) => i.branchId === workingBranchId);
+    }
+    const whIds = new Set(state.warehouses.filter((w) => w.branchId === workingBranchId).map((w) => w.id));
+    return buildGlobalCatalogItemsForBranch({
+      items: state.items,
+      masterItems: state.masterItems,
+      branchId: workingBranchId,
+      branchWarehouseIds: whIds,
+      role: currentUser?.role,
+    });
+  }, [
+    state.items,
+    state.masterItems,
+    state.warehouses,
+    state.settings.showGlobalItemCatalogInBranches,
+    workingBranchId,
+    currentUser?.role,
+  ]);
 
   // Reset form defaults when switching branch or invoice type
   useEffect(() => {
-    const primaryWh = branchWarehouses.find((w) => w.isPrimary) ?? branchWarehouses[0];
-    setWarehouseId(primaryWh?.id ?? '');
-    const primaryCb = branchCashboxes.find((c) => c.isPrimary) ?? branchCashboxes[0];
-    setCashboxId(primaryCb?.id ?? '');
+    setWarehouseId(resolveDefaultWarehouseId(state.warehouses, workingBranch, currentUser));
+    setCashboxId(resolveDefaultCashboxId(state.cashboxes, workingBranch, currentUser));
     setPartyId('');
     setSelectedItemId('');
     setPriceInput('');
@@ -1552,7 +1592,7 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                       );
                       setPriceInput(String(nextPrice));
                     }}
-                    className="h-8 px-1.5 w-full rounded-md border border-emerald-500/80 dark:border-emerald-500/60 bg-emerald-50/40 dark:bg-emerald-950/30 text-[11px] font-bold text-slate-900 dark:text-slate-100 disabled:opacity-50 disabled:border-slate-300 disabled:bg-slate-50"
+                    className="h-8 px-1.5 w-full rounded-md border border-emerald-500/80 dark:border-emerald-500/60 bg-emerald-50/40 dark:bg-emerald-950/30 text-[11px] font-bold text-slate-900 dark:text-slate-100 disabled:opacity-70 disabled:border-slate-300 disabled:bg-slate-100 dark:disabled:border-slate-700 dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
                   >
                     {!selectedItem ? (
                       <option value="">اختر الصنف أولاً</option>
@@ -1568,6 +1608,28 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                     )}
                   </select>
                 </div>
+                {selectedItem && (() => {
+                  const activeUnitName = selectedUnitName || selectedItem.unit;
+                  const extra = (selectedItem.extraUnits || []).find((u) => u.unitName === activeUnitName);
+                  const factor = extra && extra.packFactor > 0 ? extra.packFactor : 1;
+                  const stockInUnit = selectedItemStock / factor;
+                  const formattedStock = Number.isInteger(stockInUnit) ? stockInUnit : Number(stockInUnit.toFixed(2));
+                  return (
+                    <div
+                      data-testid="invoice-unit-stock-hint"
+                      className="col-span-2 sm:col-span-12 text-[10.5px] text-emerald-800 dark:text-emerald-300 flex flex-wrap items-center gap-2 px-1"
+                    >
+                      <span className="font-semibold">
+                        الوحدة المختارة: {activeUnitName}
+                        {extra ? ` (1 ${activeUnitName} = ${factor} ${selectedItem.unit})` : ' (أساسية)'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums font-bold">
+                        المتاح بالمخزن: {formattedStock} {activeUnitName}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 <div className="col-span-1 sm:col-span-2 flex items-center gap-1">
                   <label
@@ -3065,11 +3127,21 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   aria-label="مقاس الورق"
                   value={previewPaper}
                   onChange={(e) =>
-                    setPreviewPaper(e.target.value as 'a4' | 'a5' | 'thermal80' | 'thermal58')
+                    setPreviewPaper(
+                      e.target.value as
+                        | 'a4'
+                        | 'a4_half_top'
+                        | 'a4_duplicate'
+                        | 'a5'
+                        | 'thermal80'
+                        | 'thermal58'
+                    )
                   }
                   className="h-7 px-1.5 rounded-md border border-slate-300 bg-slate-50 text-[11px] font-semibold cursor-pointer"
                 >
-                  <option value="a4">A4</option>
+                  <option value="a4">A4 كامل</option>
+                  <option value="a4_half_top">نصف A4 علوي</option>
+                  <option value="a4_duplicate">نسختان A4 (أصل + صورة)</option>
                   <option value="a5">A5</option>
                   <option value="thermal80">حراري 80mm</option>
                   <option value="thermal58">حراري 58mm</option>
@@ -3423,16 +3495,32 @@ export function InvoicesView({ invoiceType }: InvoicesViewProps) {
                   </div>
                 </div>
                 <div>
-                  <div className="text-[9.5px] text-slate-500">الرصيد</div>
-                  <div className="font-mono font-bold num text-emerald-700 dark:text-emerald-400">
-                    {selectedItem ? selectedItemStock : '—'}
+                  <div className="text-[9.5px] text-slate-500">الرصيد ({selectedItem ? selectedUnitName || selectedItem.unit : '—'})</div>
+                  <div className="font-mono font-bold num tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {selectedItem
+                      ? (() => {
+                          const extra = (selectedItem.extraUnits || []).find(
+                            (u) => u.unitName === (selectedUnitName || selectedItem.unit)
+                          );
+                          const f = extra && extra.packFactor > 0 ? extra.packFactor : 1;
+                          const converted = selectedItemStock / f;
+                          return Number.isInteger(converted) ? converted : converted.toFixed(2);
+                        })()
+                      : '—'}
                   </div>
                 </div>
                 <div>
                   <div className="text-[9.5px] text-slate-500">التكلفة</div>
-                  <div className="font-mono font-bold num text-slate-700 dark:text-slate-200">
+                  <div className="font-mono font-bold num tabular-nums text-slate-700 dark:text-slate-200">
                     {selectedItem && (currentUser.role === 'admin' || currentUser.canViewCostPrice !== false)
-                      ? formatMoney(selectedItem.costPrice, '')
+                      ? formatMoney(
+                          computeUnitPriceFromBase(
+                            selectedItem,
+                            selectedUnitName || selectedItem.unit,
+                            'cost'
+                          ),
+                          ''
+                        )
                       : '—'}
                   </div>
                 </div>

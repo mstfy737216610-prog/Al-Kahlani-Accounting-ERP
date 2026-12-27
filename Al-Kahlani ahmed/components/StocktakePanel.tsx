@@ -868,6 +868,9 @@ export function StocktakePanel({ focusReportId }: { focusReportId?: string }) {
             title={`محضر جرد ومطابقة مخزن — ${printReport.reportNumber}`}
             filename={`stocktake-${printReport.reportNumber}.html`}
             header={header}
+            headerFields={state.settings.printHeaderFields}
+            defaultPaper={state.settings.defaultPrintPaper || 'a4'}
+            defaultFontScale={state.settings.printFontScale || 'md'}
             showLogo={state.settings.showLogoOnInvoice !== false}
           >
             <div className="space-y-4 text-xs">

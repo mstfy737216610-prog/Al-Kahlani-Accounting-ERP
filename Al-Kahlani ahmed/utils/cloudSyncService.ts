@@ -23,6 +23,17 @@ import type {
 import { generateBranchJoinKey, normalizeBranchJoinKey, sha256Hex } from './licenseEngine';
 import { hashUserPassword } from './backupSyncEngine';
 import { generateUuid } from './syncEngine';
+
+const CANONICAL_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Ensures any global_id sent to PostgreSQL UUID columns is a valid deterministic UUID. */
+export function toCanonicalUuid(raw?: string | null): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return generateUuid();
+  if (CANONICAL_UUID_REGEX.test(clean)) return clean.toLowerCase();
+  const h = sha256Hex(`alkahlani-gid:${clean}`).toLowerCase();
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
 import { getTrustedEpochMs, getTrustedIsoTimestamp } from './monotonicClock';
 import { buildSmartNumberingFromPreset } from './rbacNumbering';
 
@@ -875,7 +886,7 @@ export function registerOwnerAccountInState(params: {
       companyName: storeTitle,
       companyEmail: email,
       phone: fullE164,
-      numbering: buildSmartNumberingFromPreset('simple_sequential'),
+      numbering: buildSmartNumberingFromPreset('erp_standard'),
       syncConfig: {
         ...(params.state.settings.syncConfig || {
           orgId: `ORG-${tenantSlug.toUpperCase()}`,
@@ -1125,7 +1136,7 @@ export function buildSupabaseUpsertRow(params: {
 
   const base: Record<string, unknown> = {
     id: nonEmpty(p.id, recordId),
-    global_id: globalId,
+    global_id: toCanonicalUuid(globalId || nonEmpty(p.id, recordId)),
     tenant_id: resolvedTenantId,
     user_id: ownerUserId,
     branch_id: resolvedBranchId,
@@ -1547,9 +1558,7 @@ export function validateUpsertRowAgainstSchema(
       cleaned[req] = '';
     }
   }
-  if (!String(cleaned.global_id || '').trim() && String(cleaned.id || '').trim()) {
-    cleaned.global_id = String(cleaned.id).trim();
-  }
+  cleaned.global_id = toCanonicalUuid(String(cleaned.global_id || cleaned.id || '').trim());
   if (tableName === 'accounts') {
     if (cleaned.code === undefined || cleaned.code === null || !String(cleaned.code).trim()) {
       cleaned.code = '1000';
@@ -2048,6 +2057,7 @@ export async function fetchRemoteSubscriptions(params: {
       start_date?: string;
       end_date?: string;
       status?: ClientSubscription['status'];
+      subscription_mode?: string;
       notes?: string;
       created_at?: string;
       payload_json?: Partial<ClientSubscription>;
@@ -2067,6 +2077,12 @@ export async function fetchRemoteSubscriptions(params: {
       isPaid: r.payload_json?.isPaid !== undefined ? Boolean(r.payload_json.isPaid) : true,
       maxBranches: Number(r.max_branches ?? r.payload_json?.maxBranches ?? 3),
       status: (r.status || r.payload_json?.status || 'active') as ClientSubscription['status'],
+      syncMode:
+        r.subscription_mode === 'drive_only'
+          ? 'drive_only'
+          : r.subscription_mode === 'cloud_and_drive'
+            ? 'cloud'
+            : r.payload_json?.syncMode || 'cloud',
       notes: r.notes || r.payload_json?.notes,
       createdAt: r.created_at || r.payload_json?.createdAt || new Date().toISOString(),
     }));
@@ -2090,34 +2106,37 @@ export async function upsertRemoteSubscription(params: {
   if (!fetchFn) return { ok: false, error: 'fetch unavailable' };
 
   const s = params.subscription;
-  const nowIso = new Date().toISOString();
-  const row = {
-    id: s.id,
-    tenant_id: s.tenantId || s.id,
-    user_id: params.ownerUserId || s.tenantId || s.id,
-    branch_id: '',
-    office_name: s.officeName || '',
-    owner_name: s.ownerName || '',
-    phone: s.phone || '',
-    plan: s.plan || 'annual',
-    max_branches: Math.max(1, Number(s.maxBranches) || 1),
-    amount: Number(s.amount) || 0,
-    start_date: s.startDate || '',
-    end_date: s.endDate || '',
-    status: s.status || 'active',
-    notes: s.notes || '',
-    updated_at: nowIso,
-    payload_json: s,
-  };
+  const tenantId = (s.tenantId || s.id || '').trim();
+  if (!tenantId) {
+    return { ok: false, error: 'معرّف المشترك مفقود.' };
+  }
+  const subscriptionMode = s.syncMode === 'drive_only' ? 'drive_only' : 'cloud_and_drive';
   try {
-    const resp = await fetchFn(`${cleanUrl}/rest/v1/subscriptions?on_conflict=id`, {
+    const rpcResp = await fetchFn(`${cleanUrl}/rest/v1/rpc/admin_upsert_subscription`, {
       method: 'POST',
-      headers: buildSupabaseHeaders(anonKey, params.accessToken, {
-        Prefer: 'resolution=merge-duplicates,return=minimal',
+      headers: buildSupabaseHeaders(anonKey, params.accessToken),
+      body: JSON.stringify({
+        p_tenant_id: tenantId,
+        p_status: s.status || 'active',
+        p_plan: s.plan || 'annual',
+        p_subscription_mode: subscriptionMode,
+        p_end_date: s.endDate || '',
+        p_max_branches: Math.max(1, Number(s.maxBranches) || 1),
+        p_amount: Number(s.amount) || 0,
+        p_notes: s.notes || '',
       }),
-      body: JSON.stringify([row]),
     });
-    if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
+    if (!rpcResp.ok) {
+      const errBody = await rpcResp.text().catch(() => '');
+      return {
+        ok: false,
+        error: translateSupabaseHttpError(rpcResp.status, errBody, 'subscriptions'),
+      };
+    }
+    const json = (await rpcResp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (json && json.ok === false) {
+      return { ok: false, error: json.error || 'تعذر حفظ الاشتراك على الخادم.' };
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'network_error' };
@@ -2711,13 +2730,25 @@ export async function runCloudSyncAll(params: {
         }
         try {
           if (entry.operation === 'DELETE') {
-            const tenantFilter =
+            // Soft-delete (sync_flag = 2) with single id filter (never duplicate PostgREST `or=` params)
+            // so other devices receive the tombstone instead of re-uploading the deleted row.
+            const scopedFilter =
               tenantId && tenantId !== ownerUserId
-                ? `&or=(tenant_id.eq.${encodeURIComponent(tenantId)},user_id.eq.${encodeURIComponent(ownerUserId)})`
+                ? `&tenant_id=eq.${encodeURIComponent(tenantId)}`
                 : `&user_id=eq.${encodeURIComponent(ownerUserId)}`;
             const resp = await fetchWithAutoRefresh(
-              `${supabaseUrl}/rest/v1/${entry.tableName}?or=(global_id.eq.${encodeURIComponent(entry.globalId)},id.eq.${encodeURIComponent(entry.recordId)})${tenantFilter}`,
-              { method: 'DELETE' }
+              `${supabaseUrl}/rest/v1/${entry.tableName}?id=eq.${encodeURIComponent(entry.recordId)}${scopedFilter}`,
+              {
+                method: 'PATCH',
+                headers: {
+                  Prefer: 'return=minimal',
+                },
+                body: JSON.stringify({
+                  sync_flag: 2,
+                  updated_at: nowIso,
+                  last_sync_time: trustedMs,
+                }),
+              }
             );
             if (resp.ok) {
               deletedCount++;
@@ -2862,8 +2893,8 @@ export async function runCloudSyncAll(params: {
             ? `or=(tenant_id.eq.${encodeURIComponent(tenantId)},user_id.eq.${encodeURIComponent(ownerUserId)})`
             : `user_id=eq.${encodeURIComponent(ownerUserId)}`;
         try {
-          const PAGE_SIZE = 1000;
-          const MAX_PAGES = 50;
+          const PAGE_SIZE = params.fullRepull ? 1000 : 250;
+          const MAX_PAGES = params.fullRepull ? 50 : 20;
           const rows: Array<{
             global_id?: string;
             sync_flag?: number;
@@ -2947,8 +2978,12 @@ export async function runCloudSyncAll(params: {
             );
             if (r.sync_flag === 2) {
               if (idx >= 0) {
-                currentArr.splice(idx, 1);
-                pulledCount++;
+                const localUpdated = String(currentArr[idx].updatedAt || '');
+                // Never let an older tombstone erase a newer local modification.
+                if (!localUpdated || incomingUpdated >= localUpdated) {
+                  currentArr.splice(idx, 1);
+                  pulledCount++;
+                }
               }
               continue;
             }

@@ -428,6 +428,10 @@ CREATE TABLE IF NOT EXISTS public.invoices (
   payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_unique_number
+  ON public.invoices (tenant_id, branch_id, invoice_type, UPPER(TRIM(invoice_number)))
+  WHERE sync_flag <> 2 AND TRIM(invoice_number) <> '';
+
 CREATE TABLE IF NOT EXISTS public.returns (
   id TEXT PRIMARY KEY,
   global_id UUID UNIQUE NOT NULL DEFAULT gen_random_uuid(),
@@ -445,6 +449,10 @@ CREATE TABLE IF NOT EXISTS public.returns (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_returns_unique_number
+  ON public.returns (tenant_id, branch_id, return_type, UPPER(TRIM(invoice_number)))
+  WHERE sync_flag <> 2 AND TRIM(invoice_number) <> '';
 
 CREATE TABLE IF NOT EXISTS public.expenses (
   id TEXT PRIMARY KEY,
@@ -2156,13 +2164,14 @@ BEGIN
       max_branches = GREATEST(1, COALESCE(p_max_branches, max_branches)),
       amount = COALESCE(p_amount, amount),
       notes = COALESCE(p_notes, notes),
+      sync_flag = 1,
       updated_at = NOW(),
       last_sync_time = EXTRACT(EPOCH FROM NOW())::bigint * 1000
     WHERE id = v_existing_id;
   ELSE
     INSERT INTO public.subscriptions (
       id, tenant_id, user_id, plan, status, subscription_mode,
-      start_date, end_date, max_branches, amount, notes, last_sync_time
+      start_date, end_date, max_branches, amount, notes, sync_flag, last_sync_time
     ) VALUES (
       'sub-' || replace(gen_random_uuid()::text, '-', ''),
       v_tid, v_tid,
@@ -2174,6 +2183,7 @@ BEGIN
       GREATEST(1, COALESCE(p_max_branches, 3)),
       COALESCE(p_amount, 0),
       COALESCE(p_notes, ''),
+      1,
       EXTRACT(EPOCH FROM NOW())::bigint * 1000
     );
   END IF;

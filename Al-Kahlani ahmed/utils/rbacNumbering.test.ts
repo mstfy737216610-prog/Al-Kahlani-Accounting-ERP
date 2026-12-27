@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   BUILTIN_ROLE_TEMPLATES,
   buildAssignmentFromTemplate,
+  canUserUseCashbox,
+  canUserUseWarehouse,
   checkUserDiscountLimit,
+  filterCashboxesForUser,
   filterWarehousesForUser,
   formatSmartCode,
   generateBranchPrefixAndRange,
@@ -14,6 +17,8 @@ import {
   getUserAccessibleBranchIds,
   hasBranchPermission,
   NUMBERING_PRESETS,
+  resolveDefaultCashboxId,
+  resolveDefaultWarehouseId,
   resolveOpeningBalanceByOrigin,
 } from './rbacNumbering';
 import type { Branch, CustomerGroup, UserAccount } from '../types/accounting';
@@ -268,5 +273,54 @@ describe('rbacNumbering — Per-Branch RBAC, Ledger-Transfer Opening Balances & 
     );
     assert.deepEqual(filterWarehousesForUser(warehouses, null), []);
   });
-});
 
+  it('enforces bidirectional cashbox and warehouse permissions and resolves defaults cleanly', () => {
+    const cashboxes = [
+      { id: 'cb-1', branchId: 'br-1', name: 'الصندوق الرئيسي', isPrimary: true },
+      { id: 'cb-2', branchId: 'br-1', name: 'صندوق المبيعات', assignedUserIds: ['u-1'] },
+      { id: 'cb-3', branchId: 'br-1', name: 'صندوق خاص', assignedUserIds: ['u-2'] },
+    ];
+    const warehouses = [
+      { id: 'wh-1', branchId: 'br-1', name: 'مخزن رئيسي', isPrimary: true },
+      { id: 'wh-2', branchId: 'br-1', name: 'مخزن فرعي', assignedUserIds: ['u-1'] },
+      { id: 'wh-3', branchId: 'br-1', name: 'مخزن مقفل', assignedUserIds: ['u-2'] },
+    ];
+    const brWithDefaults = {
+      id: 'br-1',
+      defaultCashboxId: 'cb-2',
+      defaultWarehouseId: 'wh-2',
+    };
+
+    // User u-1 allowed only cb-2 via user.allowedCashboxIds
+    const restrictedUser = {
+      id: 'u-1',
+      role: 'trusted' as const,
+      allowedCashboxIds: ['cb-2'],
+      allowedWarehouseIds: ['wh-1', 'wh-3'], // wh-3 denied by warehouse.assignedUserIds!
+    };
+    assert.equal(canUserUseCashbox(cashboxes[0], restrictedUser), false);
+    assert.equal(canUserUseCashbox(cashboxes[1], restrictedUser), true);
+    assert.equal(canUserUseCashbox(cashboxes[2], restrictedUser), false);
+    assert.deepEqual(filterCashboxesForUser(cashboxes, restrictedUser).map((c) => c.id), ['cb-2']);
+
+    assert.equal(canUserUseWarehouse(warehouses[0], restrictedUser), true);
+    assert.equal(canUserUseWarehouse(warehouses[1], restrictedUser), false);
+    assert.equal(canUserUseWarehouse(warehouses[2], restrictedUser), false);
+    assert.deepEqual(filterWarehousesForUser(warehouses, restrictedUser).map((w) => w.id), ['wh-1']);
+
+    // Default resolution falls back to allowed primary when branch default is restricted
+    assert.equal(resolveDefaultCashboxId(cashboxes, brWithDefaults, restrictedUser), 'cb-2');
+    assert.equal(resolveDefaultWarehouseId(warehouses, brWithDefaults, restrictedUser), 'wh-1');
+
+    // Admin always sees all and honors branch default
+    const adminUser = { id: 'admin-1', role: 'admin' as const };
+    assert.equal(filterCashboxesForUser(cashboxes, adminUser).length, 3);
+    assert.equal(resolveDefaultCashboxId(cashboxes, brWithDefaults, adminUser), 'cb-2');
+    assert.equal(resolveDefaultWarehouseId(warehouses, brWithDefaults, adminUser), 'wh-2');
+
+    // Explicit user default wins when allowed
+    const userWithDefault = { id: 'u-1', role: 'trusted' as const, defaultCashboxId: 'cb-2', defaultWarehouseId: 'wh-2' };
+    assert.equal(resolveDefaultCashboxId(cashboxes, { id: 'br-1', defaultCashboxId: 'cb-1' }, userWithDefault), 'cb-2');
+    assert.equal(resolveDefaultWarehouseId(warehouses, { id: 'br-1', defaultWarehouseId: 'wh-1' }, userWithDefault), 'wh-2');
+  });
+});

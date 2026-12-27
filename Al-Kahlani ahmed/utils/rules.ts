@@ -463,14 +463,28 @@ export function computeSystemAlerts(
     .filter((entry) => Boolean(entry.customer))
     .sort((a, b) => b.overdueDays - a.overdueDays || b.overdueAmount - a.overdueAmount);
 
+  const whList = state.warehouses || [];
+  const scopedWhIds = new Set(
+    whList
+      .filter((w) => effectiveBranch === 'all' || w.branchId === effectiveBranch)
+      .map((w) => w.id)
+  );
+
   const lowStockItems = items
     .filter((item) => {
       const meta = item as unknown as { isArchived?: boolean; deleted?: boolean; isDeletedAfterSync?: boolean };
       if (meta.isArchived || meta.deleted || meta.isDeletedAfterSync) return false;
       return Number(item.reorderLevel) > 0;
     })
-    .map((item) => ({ item, totalStock: getItemTotalStock(item) }))
-    .filter((entry) => entry.totalStock <= Number(entry.item.reorderLevel))
+    .map((item) => {
+      const matchingEntries = Object.entries(item.stockByWarehouse || {}).filter(([whId]) =>
+        scopedWhIds.size === 0 ? true : scopedWhIds.has(whId)
+      );
+      const totalStock = matchingEntries.reduce((sum, [, qty]) => sum + (Number(qty) || 0), 0);
+      return { item, totalStock, hasWarehouseEntry: matchingEntries.length > 0 };
+    })
+    .filter((entry) => entry.hasWarehouseEntry && entry.totalStock <= Number(entry.item.reorderLevel))
+    .map(({ item, totalStock }) => ({ item, totalStock }))
     .sort((a, b) => a.totalStock - b.totalStock);
 
   const pendingTransfersCount = state.stockTransfers.filter((t) => {

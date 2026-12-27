@@ -58,7 +58,8 @@ test('Pre-registration clean state & new owner registration defaults to simple_s
 
   assert.equal(res.nextState.settings.hasRegisteredAccount, true);
   assert.equal(res.nextState.settings.companyName, 'شركة الكحلاني الزراعية');
-  assert.equal(res.nextState.settings.numbering?.presetId, 'simple_sequential');
+  assert.equal(res.nextState.settings.numbering?.presetId, 'erp_standard');
+  assert.equal(res.nextState.settings.numbering?.globalSequenceAcrossBranches, true);
   assert.equal(res.nextState.customers.length, 0);
   assert.equal(res.nextState.invoices.length, 0);
 });
@@ -123,9 +124,10 @@ test('simple_sequential numbering generates clean 1, 2, 3 per branch while getDe
   assert.equal(s1, '1');
 });
 
-test('Clean initial state starts with simple_sequential numbering and zero default units/groups', () => {
+test('Clean initial state starts with erp_standard unified numbering and zero default units/groups', () => {
   const init = createCleanInitialState();
-  assert.equal(init.settings.numbering?.presetId, 'simple_sequential');
+  assert.equal(init.settings.numbering?.presetId, 'erp_standard');
+  assert.equal(init.settings.numbering?.globalSequenceAcrossBranches, true);
   assert.deepEqual(init.settings.customUnits, []);
   assert.deepEqual(init.settings.customItemGroups, []);
 });
